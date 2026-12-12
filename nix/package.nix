@@ -40,7 +40,7 @@ pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
     src = dependencySource;
     inherit pnpm;
     fetcherVersion = 5;
-    hash = "sha256-5GUxQbmkgWndebt9n+RYx9pQ+xtVw9Fuog0oH2gOprI=";
+    hash = "sha256-Jd7QV8XAEkn/CHnFo32IS14cqFUYuTXRUn01OLYmZfo=";
   };
 
   nativeBuildInputs = [
