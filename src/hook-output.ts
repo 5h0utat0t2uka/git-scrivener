@@ -2,9 +2,9 @@
 // Keep CR/LF, tabs and optional SGR styling. Never buffer control-string payloads.
 const controls = /[[\p{Cc}--[\t\r\n]]\p{Bidi_Control}\p{Zl}\p{Zp}]/v;
 
-// Most colored logs contain only complete resets, bold and 16-color sequences.
+// prek renders status backgrounds with a foreground color plus reverse video (e.g. 32;7).
 // oxlint-disable-next-line no-control-regex -- match the literal SGR introducer
-const basicStyle = /\x1b\[(?:[01];)?(?:[0-4]|[34][0-79]|9[0-7]|10[0-7])?m/g;
+const basicStyle = /\x1b\[(?:[01];)?(?:[0-4]|7|27|3[0-7];7|[34][0-79]|9[0-7]|10[0-7])?m/g;
 
 // Accept ordinary styling and indexed/RGB colors, excluding concealment and
 // other modes that could obscure the CLI's own status messages.
@@ -20,6 +20,8 @@ function safeStyle(parameters: string) {
       for (let n = 0; n < count; n++) if (codes[++i]! > 255) return false;
     } else if (!(
       code <= 4 ||
+      code === 7 || // reverse video
+      code === 27 || // restore normal video
       (code >= 22 && code <= 24) ||
       (code >= 30 && code <= 49) ||
       (code >= 90 && code <= 97) ||

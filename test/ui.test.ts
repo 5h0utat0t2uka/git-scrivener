@@ -5,6 +5,7 @@ import { setTimeout } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import test from "node:test";
 import type { TestContext } from "node:test";
+import { createHookFilter } from "../src/hook-output.ts";
 import { createUi } from "../src/ui.ts";
 import { GenerationAborted } from "../src/generate.ts";
 import { InteractionError } from "../src/review.ts";
@@ -633,6 +634,20 @@ test("commit output preserves hook colors and split escape sequences alongside t
   assert.ok(view.text().includes("Checks...\x1b[42mPassed\x1b[m\n"));
   assert.ok(view.text().includes("zizmor...\x1b[46mSkipped\x1b[m\n"));
   assert.equal(stripVTControlCharacters(view.text()), "│  Checks...Passed\n│  zizmor...Skipped\n");
+});
+
+test("reverse video survives every chunk split without allowing other terminal commands", () => {
+  const styled = "\x1b[32;7mPassed\x1b[0m \x1b[36;7mSkipped\x1b[0m \x1b[7mstatus\x1b[27m";
+  const blocked = "\x1b[7J\x1b[?7h\x1b[32;7;8m\x1b[28m\x1b]0;title\x07";
+  for (const input of [styled, styled + blocked]) {
+    for (let i = 0; i <= input.length; i++) {
+      for (const color of [true, false]) {
+        const filter = createHookFilter(color);
+        const actual = filter(input.slice(0, i)) + filter(input.slice(i));
+        assert.equal(actual, color ? styled : "Passed Skipped status", `split at ${i}`);
+      }
+    }
+  }
 });
 
 test("commit output handles split CRLF, carriage returns, and partial final lines", (t) => {
