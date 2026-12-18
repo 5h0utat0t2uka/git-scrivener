@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, readFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { readStagedDiffBytes, readStagedSnapshot, RepositoryError } from "../src/git.ts";
 import { fixture } from "./fixture.ts";
@@ -8,6 +8,81 @@ import { fixture } from "./fixture.ts";
 test("rejects a directory outside a Git working tree", async (t) => {
   const repo = fixture(t, false);
   await assert.rejects(readStagedSnapshot(repo), RepositoryError);
+});
+
+test("rejects the Git directory even when HEAD resolves", async (t) => {
+  const repo = fixture(t);
+  repo.git(["commit", "--allow-empty", "-m", "test: initial"]);
+  const cwd = join(repo.cwd, ".git");
+  await assert.rejects(readStagedDiffBytes({ cwd, env: repo.env }), /inside a Git working tree/);
+});
+
+test("an existing non-commit HEAD is not an unborn branch", async (t) => {
+  const repo = fixture(t);
+  const blob = repo.git(["hash-object", "-w", "--stdin"], { input: "blob" }).trim();
+  repo.git(["update-ref", "refs/tags/not-a-commit", blob]);
+  repo.git(["symbolic-ref", "HEAD", "refs/tags/not-a-commit"]);
+  await assert.rejects(readStagedSnapshot(repo), /HEAD does not resolve/);
+});
+
+test("a locked index fails closed without reporting a merge conflict", async (t) => {
+  const repo = fixture(t);
+  repo.write("file.txt", "staged\n");
+  repo.git(["add", "file.txt"]);
+  repo.write(".git/index.lock", "locked");
+  await assert.rejects(readStagedSnapshot(repo), /Git write-tree failed/);
+  assert.equal(readFileSync(join(repo.cwd, ".git/index.lock"), "utf8"), "locked");
+});
+
+test("normal inspection reads state twice without a separate conflict scan", async (t) => {
+  const repo = fixture(t);
+  repo.git(["commit", "--allow-empty", "-m", "test: initial"]);
+  repo.write("file.txt", "staged\n");
+  repo.git(["add", "file.txt"]);
+  const trace = join(repo.cwd, "git-trace.log");
+  await readStagedSnapshot({ cwd: repo.cwd, env: { ...repo.env, GIT_TRACE: trace } });
+  const commands = readFileSync(trace, "utf8");
+  assert.doesNotMatch(commands, /ls-files --unmerged/);
+  assert.equal(commands.match(/git write-tree/g)?.length, 2);
+  assert.equal(commands.match(/git rev-parse/g)?.length, 2);
+  assert.equal(commands.match(/git symbolic-ref/g)?.length, 2);
+  assert.equal(commands.match(/git diff --cached/g)?.length, 2);
+});
+
+test("rejects a change during path enumeration and propagates a failed path read", async (t) => {
+  const repo = fixture(t);
+  repo.git(["commit", "--allow-empty", "-m", "test: initial"]);
+  repo.write("file.txt", "staged\n");
+  repo.git(["add", "file.txt"]);
+  const shell = repo.git(["var", "GIT_SHELL_PATH"]).trim();
+  repo.write(
+    "git",
+    `#!${shell}
+export PATH="$TEST_GIT_PATH"
+for arg in "$@"; do
+  if [ "$arg" = --name-only ]; then
+    if [ "$TEST_FAIL" = yes ]; then exit 2; fi
+    git add -- file.txt || exit 3
+  fi
+done
+exec git "$@"
+`,
+  );
+  chmodSync(join(repo.cwd, "git"), 0o700);
+  const env = {
+    ...repo.env,
+    TEST_GIT_PATH: repo.env.PATH,
+    PATH: repo.cwd + delimiter + repo.env.PATH,
+  };
+  await assert.rejects(
+    readStagedSnapshot({ cwd: repo.cwd, env: { ...env, TEST_FAIL: "yes" } }),
+    /Git diff failed/,
+  );
+  repo.write("file.txt", "changed during inspection\n");
+  await assert.rejects(
+    readStagedSnapshot({ cwd: repo.cwd, env }),
+    /changed while reading the diff/,
+  );
 });
 
 test("rejects an empty initial index and untracked files", async (t) => {
@@ -131,6 +206,16 @@ test("rejects an oversized diff instead of returning a truncated patch", async (
   await assert.rejects(
     readStagedSnapshot({ ...repo, maxDiffBytes: 512 }),
     /exceeds the 512-byte limit/,
+  );
+});
+
+test("the patch size error wins when both diff outputs exceed the limit", async (t) => {
+  const repo = fixture(t);
+  repo.write("long-path.txt", "staged\n");
+  repo.git(["add", "long-path.txt"]);
+  await assert.rejects(
+    readStagedSnapshot({ ...repo, maxDiffBytes: 4 }),
+    /exceeds the 4-byte limit/,
   );
 });
 
