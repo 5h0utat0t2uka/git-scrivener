@@ -90,6 +90,10 @@ let
     model = "claude-test-model";
   };
   anthropicDefault = enabled { provider = "anthropic"; };
+  # Home Manager throws while evaluating a configuration with failed assertions.
+  invalidRoot = builtins.tryEval (valid (enabled {
+    allowSecretsByRepository."relative" = [ "unused:example.txt" ];
+  }));
   invalidProvider =
     builtins.tryEval
       (evaluate { provider = "other"; }).config.programs.git-scrivener.provider;
@@ -112,7 +116,7 @@ assert valid (evaluate {
 });
 assert valid defaults && valid japanese && valid anthropic && valid anthropicDefault;
 assert valid scoped;
-assert !valid (enabled { allowSecretsByRepository."relative" = [ "unused:example.txt" ]; });
+assert !invalidRoot.success || !invalidRoot.value;
 assert !invalidProvider.success && !invalidLanguage.success;
 assert lib.all (result: !result.success) invalidModels;
 assert lib.all (result: lib.length (installed result) == 1) [
