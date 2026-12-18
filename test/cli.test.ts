@@ -94,23 +94,28 @@ test("Anthropic requires only its selected key and still requires an interactive
   }
 });
 
-test("--check inspects staged changes without printing the patch or creating a commit", (t) => {
+test("--check reports the byte count without listing paths, printing the patch, or committing", (t) => {
   const repo = fixture(t);
   repo.write("file.txt", "PRIVATE_STAGED_CONTENT\n");
   repo.git(["add", "file.txt"]);
   const index = repo.git(["ls-files", "--stage", "-z"]);
+  const bytes = Buffer.byteLength(repo.git(["diff", "--cached"]));
+  const trace = join(repo.cwd, "git-trace.log");
   const result = spawnSync(
     process.execPath,
     [cli, "--check", "--provider", "anthropic", "--model", "claude-test-model", "--language", "ja"],
     {
       cwd: repo.cwd,
-      env: repo.env,
+      env: { ...repo.env, GIT_TRACE: trace },
       encoding: "utf8",
     },
   );
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Staged diff ready/);
+  assert.equal(result.stdout, `Staged diff ready (${bytes} bytes). No data was sent.\n`);
+  const commands = readFileSync(trace, "utf8");
+  assert.match(commands, /diff --cached/);
+  assert.doesNotMatch(commands, /--name-only/);
   assert.doesNotMatch(result.stdout + result.stderr, /PRIVATE_STAGED_CONTENT/);
   assert.equal(repo.git(["ls-files", "--stage", "-z"]), index);
   repo.git(["rev-parse", "--verify", "--quiet", "HEAD"], { status: 1 });

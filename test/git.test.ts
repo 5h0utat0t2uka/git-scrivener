@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { readStagedSnapshot, RepositoryError } from "../src/git.ts";
+import { readStagedDiffBytes, readStagedSnapshot, RepositoryError } from "../src/git.ts";
 import { fixture } from "./fixture.ts";
 
 test("rejects a directory outside a Git working tree", async (t) => {
@@ -141,6 +141,14 @@ test("measures the complete diff in UTF-8 bytes, including its patch headers", a
   const snapshot = await readStagedSnapshot(repo);
   assert.equal(snapshot.diffBytes, Buffer.byteLength(snapshot.diff, "utf8"));
   assert.ok(snapshot.diffBytes > snapshot.diff.length);
+  assert.equal(
+    await readStagedDiffBytes({ ...repo, maxDiffBytes: snapshot.diffBytes }),
+    snapshot.diffBytes,
+  );
+  await assert.rejects(
+    readStagedDiffBytes({ ...repo, maxDiffBytes: snapshot.diffBytes - 1 }),
+    /exceeds/,
+  );
   await assert.doesNotReject(readStagedSnapshot({ ...repo, maxDiffBytes: snapshot.diffBytes }));
   await assert.rejects(
     readStagedSnapshot({ ...repo, maxDiffBytes: snapshot.diffBytes - 1 }),
@@ -153,6 +161,7 @@ test("rejects non-UTF-8 text instead of silently replacing bytes", async (t) => 
   repo.write("invalid.txt", Buffer.from([0x61, 0x80, 0x0a]));
   repo.git(["add", "invalid.txt"]);
   await assert.rejects(readStagedSnapshot(repo), /non-UTF-8/);
+  await assert.rejects(readStagedDiffBytes(repo), /non-UTF-8/);
 });
 
 test("disables configured external diff and textconv commands", async (t) => {

@@ -91,11 +91,26 @@ async function readState(context: GitContext) {
   return { head, headRef, tree };
 }
 
-export async function readStagedSnapshot({
-  cwd = process.cwd(),
-  env = process.env,
-  maxDiffBytes = DEFAULT_MAX_DIFF_BYTES,
-}: Partial<GitContext> & { maxDiffBytes?: number } = {}): Promise<StagedSnapshot> {
+type SnapshotOptions = Partial<GitContext> & { maxDiffBytes?: number };
+
+export async function readStagedDiffBytes(options: SnapshotOptions = {}): Promise<number> {
+  const { diff } = await inspectStagedDiff(options, false);
+  return diff.length;
+}
+
+export async function readStagedSnapshot(options: SnapshotOptions = {}): Promise<StagedSnapshot> {
+  const { diff, ...state } = await inspectStagedDiff(options, true);
+  return { ...state, diff: diff.toString("utf8"), diffBytes: diff.length };
+}
+
+async function inspectStagedDiff(
+  {
+    cwd = process.cwd(),
+    env = process.env,
+    maxDiffBytes = DEFAULT_MAX_DIFF_BYTES,
+  }: SnapshotOptions,
+  includeFiles: boolean,
+) {
   if (!Number.isSafeInteger(maxDiffBytes) || maxDiffBytes <= 0) {
     throw new RepositoryError("The diff limit must be a positive integer number of bytes.");
   }
@@ -128,23 +143,7 @@ export async function readStagedSnapshot({
       overflowMessage: `The staged diff exceeds the ${maxDiffBytes}-byte limit. Stage a smaller change or explicitly increase --max-diff-bytes.`,
     },
   );
-  const names = await runGit(
-    [
-      "diff",
-      "--cached",
-      "--name-only",
-      "-z",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-color",
-      "--no-relative",
-      "--ignore-submodules=none",
-      ...(before.head === null ? [] : [before.head]),
-      "--",
-    ],
-    context,
-    { maxBuffer: maxDiffBytes },
-  );
+  const files = includeFiles ? await readStagedPaths(context, before.head, maxDiffBytes) : [];
   const after = await readState(context);
   if (
     before.head !== after.head ||
@@ -160,6 +159,28 @@ export async function readStagedSnapshot({
     throw new RepositoryError("The staged diff contains non-UTF-8 text and cannot be processed.");
   }
 
+  return { ...before, diff: result.stdout, files };
+}
+
+async function readStagedPaths(context: GitContext, head: string | null, maxDiffBytes: number) {
+  const names = await runGit(
+    [
+      "diff",
+      "--cached",
+      "--name-only",
+      "-z",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--no-relative",
+      "--ignore-submodules=none",
+      ...(head === null ? [] : [head]),
+      "--",
+    ],
+    context,
+    { maxBuffer: maxDiffBytes },
+  );
+
   // Git paths are byte sequences. Keep them intact until the UI escapes them.
   const files: Buffer[] = [];
   let start = 0;
@@ -167,12 +188,7 @@ export async function readStagedSnapshot({
     files.push(names.stdout.subarray(start, end));
     start = end + 1;
   }
-  return {
-    ...before,
-    diff: result.stdout.toString("utf8"),
-    diffBytes: result.stdout.length,
-    files,
-  };
+  return files;
 }
 
 export async function assertSnapshotUnchanged(
