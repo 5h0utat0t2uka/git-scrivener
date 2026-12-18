@@ -84,4 +84,6 @@ pnpm install --frozen-lockfile
 pnpm test
 ```
 
+The Nix build also tests hook colors with real `prek` output. To run that integration test separately, put Git, Betterleaks and `prek` on `PATH` and run `node --test test/prek.integration.ts`.
+
 [Dependency updates](docs/update.md) · [Performance measurements](docs/performance.md)

@@ -53,6 +53,7 @@ pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
     pkgs.git
     pkgs.betterleaks
     pkgs.oxlint
+    pkgs.prek
   ];
   strictDeps = true;
   CI = "true";
@@ -69,6 +70,7 @@ pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
     pnpm run typecheck
     pnpm run lint
     pnpm test
+    node --test test/prek.integration.ts
     runHook postCheck
   '';
 
