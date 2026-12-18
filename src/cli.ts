@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import {
   assertSnapshotUnchanged,
   DEFAULT_MAX_DIFF_BYTES,
+  readStagedDiffBytes,
   readStagedSnapshot,
   RepositoryError,
 } from "./git.ts";
@@ -21,9 +22,8 @@ import { parseSecretAllowances, SecretScanError } from "./secrets.ts";
 import { editMessage } from "./edit.ts";
 import { InteractionError, reviewCandidate } from "./review.ts";
 import { commitCandidate, CommitError } from "./commit.ts";
-import { createUi } from "./ui.ts";
 
-let ui: ReturnType<typeof createUi> | undefined;
+let ui: ReturnType<typeof import("./ui.ts").createUi> | undefined;
 
 async function main() {
   let values;
@@ -91,23 +91,23 @@ Files are never staged automatically. A commit requires explicit confirmation.`)
     ...(values.model === undefined ? {} : { model: values.model }),
   });
   const allowSecrets = parseSecretAllowances(values["allow-secret"] ?? []);
-  if (!values.check) {
-    if (!process.stdin.isTTY || !process.stdout.isTTY) {
-      requireApiKey(settings.provider);
-      throw new InteractionError(
-        "An interactive terminal is required. Use --check to inspect without generating.",
-      );
-    }
-    ui = createUi(values.plain ? { plain: true } : {});
-    ui.start();
-  }
-  const snapshot = await readStagedSnapshot({ maxDiffBytes: Number(limit) });
+  const maxDiffBytes = Number(limit);
   if (values.check) {
-    console.log(`Staged diff ready (${snapshot.diffBytes} bytes). No data was sent.`);
+    const diffBytes = await readStagedDiffBytes({ maxDiffBytes });
+    console.log(`Staged diff ready (${diffBytes} bytes). No data was sent.`);
     return;
   }
-  if (ui === undefined) throw new InteractionError("An interactive terminal is required.");
-  const terminal = ui;
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    requireApiKey(settings.provider);
+    throw new InteractionError(
+      "An interactive terminal is required. Use --check to inspect without generating.",
+    );
+  }
+  const { createUi } = await import("./ui.ts");
+  const terminal = createUi(values.plain ? { plain: true } : {});
+  ui = terminal;
+  terminal.start();
+  const snapshot = await readStagedSnapshot({ maxDiffBytes });
   terminal.files(snapshot.files);
   // Keep entered credentials local to generation, outside process.env and Git/editor children.
   const generationEnv = { ...process.env };
@@ -131,7 +131,7 @@ Files are never staged automatically. A commit requires explicit confirmation.`)
             ...settings,
             env: generationEnv,
             ...(previousCandidate === undefined ? {} : { previousCandidate }),
-            maxInputBytes: Number(limit),
+            maxInputBytes: maxDiffBytes,
             allowSecrets,
             confirmSecrets: (message) =>
               pause(async () => {

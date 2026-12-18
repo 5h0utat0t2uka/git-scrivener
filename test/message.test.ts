@@ -107,6 +107,15 @@ test("normalizes CRLF and trailing newlines when reading an edited message", () 
   );
 });
 
+test("preserves long internal newline runs and trims only trailing LFs", () => {
+  const body = `First${"\n".repeat(32_000)}Last \t`;
+  const message = `docs: explain\n\n${body}\n\n\nRefs: #123`;
+  const parsed = validateCommitMessage(`${message}\r\n\n`);
+  assert.equal(parsed.message, message);
+  assert.equal(parsed.body, body);
+  assert.equal(parsed.footers[0]?.value, "#123");
+});
+
 test("rejects empty messages and malformed subjects", () => {
   for (const message of [
     "",

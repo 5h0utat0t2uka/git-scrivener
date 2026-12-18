@@ -49,7 +49,7 @@ const cases = [
     name: `${provider}-generate-cancel`,
     args: ["--plain", "--provider", provider],
     mock: true,
-    expected: /Cancelled\. No commit was created/,
+    expected: /No commit was created\.\n$/,
   })),
 ];
 const samples: Record<string, Record<string, number[]>> = Object.fromEntries(

@@ -134,3 +134,40 @@ node test/benchmark.ts .benchmarks/valibot-runtime.json zod=dist/cli.js valibot=
 ```
 
 The experiment is deliberately not included in the production Nix package or its dependency lockfile. The measured candidate contains the whole CLI, both SDKs, selected-provider lazy imports, runtime schema conversion/validation, and third-party license texts. Raw timings and converted provider schemas remain in `.benchmarks/valibot-runtime.json` and `.benchmarks/valibot-probe/schemas.json`.
+
+## UI loading, staged diff inspection, and message validation
+
+Compared the bundle at `cbca768` with the optimized bundle on Linux x86_64 (Intel Xeon Platinum 8573C, Node.js 26.15.1, Git 2.56.1, Betterleaks 1.10.1, tsdown 0.23.8). Both builds use the same lockfile. The CLI now imports the UI only for interactive runs. `--check` skips the second Git diff for the path list and skips decoding the patch into a string. It still checks for invalid UTF-8, empty and oversized patches, conflicts, and changes to HEAD, the branch, or staged content.
+
+The first five rows use `test/benchmark.ts` with a small staged file on an unborn branch. The remaining CLI cases use an existing commit and a single staged file. Each row reports the median of 20 fresh processes per variant after three warmups, alternating execution order with the Node compile cache disabled.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| `--help` | 44.0 ms | 38.5 ms |
+| `--version` | 47.5 ms | 40.3 ms |
+| `--check`, unborn branch | 97.6 ms | 89.0 ms |
+| OpenAI generation → cancel, mocked API | 324.3 ms | 307.4 ms |
+| Anthropic generation → cancel, mocked API | 301.4 ms | 300.3 ms |
+| `--check`, 121-byte patch | 87.7 ms | 75.7 ms |
+| `--check`, 900,116-byte patch | 94.8 ms | 85.6 ms |
+| `--check`, 100,000 indexed files plus a 121-byte patch | 136.6 ms | 121.5 ms |
+
+Generation loads the UI and runs real Betterleaks. The differences there are within the observed run-to-run variation. These measurements exclude provider latency. Splitting the UI increases total emitted JavaScript by 2,062 bytes. Module tracing tests check that the noninteractive commands skip both Clack packages in source and bundled runs.
+
+To repeat the first five rows, save the baseline build's `dist/` and `package.json` together under `.benchmarks/phase1/base/`, then build the updated checkout and run the updated harness. Its cancellation assertion matches the current plain UI.
+
+```sh
+pnpm build
+node test/benchmark.ts .benchmarks/phase1/runtime.json before=.benchmarks/phase1/base/dist/cli.js after=dist/cli.js
+```
+
+For message validation, the previous trailing-newline regex could retry at every position in a long internal run of newlines. Both the message and the extracted body now scan backward from the end. A separate in-process test called `validateCommitMessage("feat: test\n\nx" + "\n".repeat(n) + "y")`, checked identical parsed results, and measured five calls per variant after one warmup with alternating order.
+
+| Internal newlines | Before, median | After, median |
+| ---: | ---: | ---: |
+| 4,000 | 45.8 ms | 0.69 ms |
+| 8,000 | 159.9 ms | 1.25 ms |
+| 16,000 | 632.2 ms | 1.88 ms |
+| 32,000 | 2,328.4 ms | 3.29 ms |
+
+These inputs exercise an extreme case within the 64 KiB message limit. At 20 newlines both versions took less than 0.02 ms.

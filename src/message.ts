@@ -14,11 +14,18 @@ export interface Footer {
   value: string;
 }
 
+// Scan only the suffix. A regex can retry every position in a long internal run of LFs.
+function stripTrailingNewlines(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 10) end--;
+  return value.slice(0, end);
+}
+
 export function validateCommitMessage(input: string) {
   if (Buffer.byteLength(input, "utf8") > MAX_MESSAGE_BYTES) {
     throw new MessageValidationError("The commit message exceeds the 65536-byte safety limit.");
   }
-  const message = input.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  const message = stripTrailingNewlines(input.replace(/\r\n/g, "\n"));
   if (!message.trim()) throw new MessageValidationError("The commit message is empty.");
   for (const character of message) {
     const code = character.charCodeAt(0);
@@ -86,7 +93,7 @@ export function validateCommitMessage(input: string) {
     type: header[1] ?? "",
     scope: header[2] ?? null,
     description: header[4],
-    body: body.join("\n").replace(/\n+$/, "") || null,
+    body: stripTrailingNewlines(body.join("\n")) || null,
     footers,
     breaking:
       header[3] === "!" ||
