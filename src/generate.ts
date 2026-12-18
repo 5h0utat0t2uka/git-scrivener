@@ -1,4 +1,5 @@
 import type { CommitCandidate } from "./candidate.ts";
+import { containsApiKey } from "./environment.ts";
 import { DEFAULT_MAX_DIFF_BYTES } from "./git.ts";
 import { assertNoSecrets, SecretFindingError } from "./secrets.ts";
 import type { SecretAllowance } from "./secrets.ts";
@@ -87,6 +88,9 @@ export function createCandidateGenerator(diff: string, options: GenerationOption
   const { provider } = settings;
   const env = { ...(options.env ?? process.env) };
   const apiKey = requireApiKey(provider, env);
+  if (containsApiKey(settings.model, env)) {
+    throw new GenerationError("The model identifier contains an API key. No request was made.");
+  }
   const fetch = options.fetch ?? globalThis.fetch;
   let sdk: ProviderSdk | undefined;
   let request: ReturnType<typeof prepareRequest> | undefined;
@@ -126,11 +130,7 @@ async function checkedInput(
   }
   const textToScan = [diff, previousCandidate ?? ""].join("\n");
   // Check both providers' keys, even when the other provider is selected.
-  if (
-    [env.OPENAI_API_KEY, env.ANTHROPIC_API_KEY].some(
-      (key) => key?.trim() && textToScan.includes(key),
-    )
-  ) {
+  if (containsApiKey(textToScan, env)) {
     throw new GenerationError("The API key occurs in the data to send. No request was made.");
   }
   try {
@@ -147,6 +147,14 @@ async function checkedInput(
   return input;
 }
 
+// Both SDKs consult the live process environment when constructing a client,
+// even when explicit credentials and a fixed base URL are supplied.
+function rejectCustomHeaders(name: "OPENAI_CUSTOM_HEADERS" | "ANTHROPIC_CUSTOM_HEADERS") {
+  if (process.env[name]?.trim()) {
+    throw new GenerationError(`Unset ${name} to generate a message. No request was made.`);
+  }
+}
+
 type ProviderSdk = typeof import("openai") | typeof import("@anthropic-ai/sdk");
 
 async function prepareRequest(
@@ -159,6 +167,7 @@ async function prepareRequest(
   const { CommitCandidate } = await import("./candidate.ts");
   if ("Anthropic" in sdk) {
     const { zodOutputFormat } = await import("@anthropic-ai/sdk/helpers/zod");
+    rejectCustomHeaders("ANTHROPIC_CUSTOM_HEADERS");
     const client = new sdk.Anthropic({
       apiKey,
       authToken: null,
@@ -196,6 +205,7 @@ async function prepareRequest(
     };
   }
   const { zodTextFormat } = await import("openai/helpers/zod");
+  rejectCustomHeaders("OPENAI_CUSTOM_HEADERS");
   const client = new sdk.OpenAI({
     apiKey,
     baseURL: "https://api.openai.com/v1",

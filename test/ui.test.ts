@@ -550,7 +550,7 @@ setImmediate(() => { ${action}; });
 test("Git output continues the timeline without extra gaps and preserves indentation", (t) => {
   const view = terminal(t);
   view.ui.step("Committing with Git");
-  const output = view.ui.commitOutput()!;
+  const output = view.ui.commitOutput();
   output.write("Detect hardcoded secrets...");
   assert.ok(stripVTControlCharacters(view.text()).endsWith("│  Detect hardcoded secrets..."));
   output.write("Passed\nzizmor...(no files to check)Skipped\n");
@@ -569,17 +569,46 @@ test("Git output continues the timeline without extra gaps and preserves indenta
   );
 
   const plain = terminal(t, true);
-  assert.equal(
-    plain.ui.commitOutput(),
-    undefined,
-    "plain mode must inherit Git's terminal descriptors",
-  );
-  assert.equal(plain.text(), "");
+  const stream = plain.ui.commitOutput();
+  stream.write("\x1b[32mchecked\x1b[m\nContinue? ");
+  assert.equal(plain.text(), "checked\nContinue? ");
+  assert.equal(stream.color, false);
+});
+
+test("filters split terminal commands in both modes without buffering ordinary prompts", (t) => {
+  for (const plain of [false, true]) {
+    const view = terminal(t, plain);
+    const output = view.ui.commitOutput();
+    for (const part of [
+      "A\x1b[8m\x1b",
+      "[2J",
+      "B\x1b]0;title",
+      "\x07C",
+      "\x1b]8;;url",
+      "\x1b",
+      "\\link\x1b]8;;\x1b\\",
+      "\x1bPdiscard",
+      "\x1b\\D",
+      "\x9dhidden\x9c",
+      "\x9b2K",
+      "\x1b[?25l",
+      "\x1b(B",
+      "\x00\b\x07\u202e\u2066",
+      "\x1b[" + "1".repeat(1024),
+      "m",
+      "日本語\tOK? ",
+    ])
+      output.write(part);
+    const reference = terminal(t, plain);
+    reference.ui.commitOutput().write("ABClinkD日本語\tOK? ");
+    assert.equal(view.text(), reference.text());
+    output.finish();
+  }
 });
 
 test("a large hook chunk takes one write and displays the trailing prompt immediately", (t) => {
   const view = terminal(t);
-  const output = view.ui.commitOutput()!;
+  const output = view.ui.commitOutput();
   output.write("check passed\n".repeat(1000) + "Continue? ");
   assert.equal(view.chunks.length, 1);
   assert.equal(
@@ -593,7 +622,9 @@ test("a large hook chunk takes one write and displays the trailing prompt immedi
 
 test("commit output preserves hook colors and split escape sequences alongside the guide", (t) => {
   const view = terminal(t);
-  const output = view.ui.commitOutput()!;
+  const output = view.ui.commitOutput();
+  output.write("\x1b[38;2;10;20;30m\x1b[48;5;24m\x1b[m");
+  assert.ok(view.text().includes("\x1b[38;2;10;20;30m\x1b[48;5;24m\x1b[m"));
   output.write("Checks...");
   output.write("\x1b[");
   output.write("42mPassed\x1b[m\n");
@@ -606,7 +637,7 @@ test("commit output preserves hook colors and split escape sequences alongside t
 
 test("commit output handles split CRLF, carriage returns, and partial final lines", (t) => {
   const view = terminal(t);
-  const output = view.ui.commitOutput()!;
+  const output = view.ui.commitOutput();
   output.write("Checking...");
   output.write("\r");
   output.write("Passed     \r");

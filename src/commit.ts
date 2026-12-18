@@ -6,6 +6,8 @@ import { promisify } from "node:util";
 import { assertSnapshotUnchanged } from "./git.ts";
 import type { StagedSnapshot } from "./git.ts";
 import { validateCommitMessage } from "./message.ts";
+import { assertSafeCommitMessage } from "./secrets.ts";
+import { withoutProviderEnv } from "./environment.ts";
 
 export class CommitError extends Error {}
 const executeFile = promisify(execFile);
@@ -17,25 +19,27 @@ export async function commitCandidate(
     cwd = process.cwd(),
     env = process.env,
     temporaryDirectory = tmpdir(),
+    onReady,
     onOutput,
     outputIsTTY = process.stdout.isTTY === true,
   }: {
     cwd?: string;
     env?: NodeJS.ProcessEnv;
     temporaryDirectory?: string;
+    onReady?: () => void;
     onOutput?: (chunk: string) => void;
     outputIsTTY?: boolean;
   } = {},
 ): Promise<void> {
   const validated = validateCommitMessage(message).message;
+  await assertSafeCommitMessage(validated, env, temporaryDirectory);
+  onReady?.();
   const directory = await mkdtemp(join(temporaryDirectory, "git-scrivener-commit-"));
   try {
     await chmod(directory, 0o700);
     const file = join(directory, "COMMIT_EDITMSG");
     await writeFile(file, `${validated}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    const commitEnv = { ...env };
-    delete commitEnv.OPENAI_API_KEY;
-    delete commitEnv.ANTHROPIC_API_KEY;
+    const commitEnv = withoutProviderEnv(env);
     // The renderer's destination is a terminal, but the hook sees our output pipe.
     // Restore automatic color for hook managers without changing explicit preferences.
     if (
@@ -67,7 +71,7 @@ export async function commitCandidate(
       }
       if (!shell.trim()) throw new CommitError("Git did not provide a POSIX shell.");
     }
-    await assertSnapshotUnchanged(snapshot, { cwd, env });
+    await assertSnapshotUnchanged(snapshot, { cwd, env: commitEnv });
     const ignoreInterrupt = () => {};
     process.on("SIGINT", ignoreInterrupt);
     process.on("SIGQUIT", ignoreInterrupt);

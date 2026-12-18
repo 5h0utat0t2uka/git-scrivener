@@ -46,7 +46,9 @@ globalThis.fetch = async (url, init) => {
     type: "feat",
     scope: "cli",
     description: japanese ? "ステージ済みの変更を追加" : "add staged changes",
-    body: requests.length > 1 ? "Regenerated candidate." : null,
+    body:
+      process.env.SCRIVENER_TEST_MESSAGE_BODY ??
+      (requests.length > 1 ? "Regenerated candidate." : null),
     breaking: false,
     breakingDescription: null,
     footers: [],

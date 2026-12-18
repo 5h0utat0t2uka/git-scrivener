@@ -403,3 +403,61 @@ for (const provider of ["openai", "anthropic"] as const) {
     );
   }
 }
+
+test("an allowed patch cannot authorize a flagged message and an edit needs fresh confirmation", async (t) => {
+  const repo = fixture(t);
+  const token = "ghp_" + "aB3dE5gH7jK9mN2pQ4sT6vW8xY0zA1bC3dE5";
+  repo.write("file.txt", token + "\n");
+  repo.git(["add", "file.txt"]);
+  repo.git(["config", "core.editor", "printf 'fix: reviewed message\\n' >"]);
+  const child = spawn(
+    process.execPath,
+    [
+      "--import",
+      fileURLToPath(new URL("./bundle-preload.ts", import.meta.url)),
+      cli,
+      "--plain",
+      "--allow-secret",
+      "github-pat:file.txt",
+    ],
+    {
+      cwd: repo.cwd,
+      env: {
+        ...repo.env,
+        TMPDIR: repo.cwd,
+        OPENAI_API_KEY: "test-api-key",
+        SCRIVENER_TEST_MESSAGE_BODY: token,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+      timeout: 15000,
+    },
+  );
+  t.after(() => {
+    if (child.exitCode === null) child.kill("SIGKILL");
+  });
+  let pending = "";
+  let errors = "";
+  let prompts = 0;
+  child.stderr.on("data", (data: Buffer) => {
+    errors += data.toString();
+  });
+  child.stdout.on("data", (data: Buffer) => {
+    pending += data.toString();
+    if (!pending.endsWith("(default: cancel): ")) return;
+    prompts++;
+    if (prompts === 1) child.stdin.write("c\n");
+    else if (prompts === 2 && pending.includes("[e]dit / [q]cancel")) child.stdin.write("e\n");
+    else child.stdin.end(pending.includes("fix: reviewed message") ? "c\n" : "q\n");
+    pending = "";
+  });
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
+  assert.equal(code, 0, errors);
+  assert.equal(prompts, 3);
+  assert.match(errors, /github-pat — commit message:3/);
+  assert.equal(errors.includes(token), false);
+  assert.equal(repo.git(["log", "-1", "--format=%B"]).trim(), "fix: reviewed message");
+  assert.equal(JSON.parse(readFileSync(join(repo.cwd, "requests.json"), "utf8")).length, 1);
+});

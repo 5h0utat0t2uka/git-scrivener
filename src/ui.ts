@@ -7,6 +7,7 @@ import type { Readable } from "node:stream";
 import type { ReadStream } from "node:tty";
 import { styleText } from "node:util";
 import { getColumns, PasswordPrompt, SelectPrompt, wrapTextWithPrefix } from "@clack/core";
+import { createHookFilter } from "./hook-output.ts";
 import { InteractionError } from "./review.ts";
 import {
   S_BAR,
@@ -192,13 +193,19 @@ export function createUi({
     },
     step,
     commitOutput() {
-      // Plain mode leaves Git and interactive hooks connected directly to the terminal.
-      if (plain) return undefined;
+      const filter = createHookFilter(!plain);
       const guide = styleText("gray", S_BAR);
       let atLineStart = true;
       let afterCarriageReturn = false;
       return {
-        write(chunk: string) {
+        color: !plain,
+        write(raw: string) {
+          const chunk = filter(raw);
+          if (!chunk) return;
+          if (plain) {
+            output.write(chunk);
+            return;
+          }
           // Batch only this chunk. A prompt may be waiting for input without a final newline.
           let formatted = "";
           for (const part of chunk.split(/(\r|\n)/)) {
@@ -354,6 +361,18 @@ export function createUi({
         muted?.destroy();
         if (plain) output.write("\n");
       }
+    },
+    async editBlockedMessage(): Promise<boolean> {
+      const choice = await ui.prompt({
+        title: "Edit the message to remove potential secrets?",
+        initialValue: "cancel",
+        choices: [
+          { value: "cancel", label: "Cancel" },
+          { value: "edit", label: "Edit" },
+        ],
+        plainQuestion: "[e]dit / [q]cancel (default: cancel): ",
+      });
+      return ["e", "edit"].includes(choice?.trim().toLowerCase() ?? "");
     },
     async confirmSecrets(provider: "openai" | "anthropic"): Promise<boolean> {
       const providerName = provider === "openai" ? "OpenAI" : "Anthropic";

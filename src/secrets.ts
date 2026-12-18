@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { containsApiKey, withoutProviderEnv } from "./environment.ts";
 
 export class SecretScanError extends Error {}
 export class SecretFindingError extends SecretScanError {}
@@ -310,6 +311,75 @@ export async function assertNoSecrets(
   } = {},
 ): Promise<void> {
   const { input, patchLines } = scanInput(diff, previousCandidate);
+  const candidateLines = lineCount(previousCandidate);
+  const findings = await scan(
+    input,
+    patchLines * 2 + candidateLines,
+    env,
+    temporaryDirectory,
+    "send",
+  );
+  if (!findings.length) return;
+  const lookup = scanLocations(diff, patchLines, candidateLines, findings);
+  const allowances = allowSecrets.map(({ rule, path }) => ({
+    rule,
+    file: Buffer.from(path),
+  }));
+  const remaining = findings.filter(
+    (finding) =>
+      !allowances.some(
+        (allowance) =>
+          allowance.rule === finding.rule && matchesFile(finding, lookup, allowance.file),
+      ),
+  );
+  if (remaining.length === 0) return;
+  throw new SecretFindingError(findingMessage(remaining, lookup));
+}
+
+// A confirmed message is a separate destination. No patch allowances or send
+// approvals apply, and the scanner receives exactly the bytes written to Git.
+export function assertNoMessageKey(message: string, env: NodeJS.ProcessEnv) {
+  if (containsApiKey(message, env)) {
+    throw new SecretScanError("The commit message contains an API key. No commit was created.");
+  }
+}
+
+export async function assertSafeCommitMessage(
+  message: string,
+  env: NodeJS.ProcessEnv,
+  temporaryDirectory: string,
+) {
+  assertNoMessageKey(message, env);
+  const contents = message + "\n";
+  const findings = await scan(
+    Buffer.from(contents),
+    lineCount(contents),
+    env,
+    temporaryDirectory,
+    "commit",
+  );
+  if (findings.length) {
+    throw new SecretFindingError(
+      "Potential secrets in the commit message. No commit was created.\n" +
+        findings
+          .slice(0, displayLimit)
+          .map(
+            ({ rule, start, end }) =>
+              `${rule} — commit message:${start}${end === start ? "" : "-" + end}`,
+          )
+          .join("\n"),
+    );
+  }
+}
+
+async function scan(
+  input: Buffer,
+  lines: number,
+  env: NodeJS.ProcessEnv,
+  temporaryDirectory: string,
+  purpose: "send" | "commit",
+): Promise<Finding[]> {
+  const stopped = purpose === "send" ? "No request was made." : "No commit was created.";
   const directory = await mkdtemp(join(temporaryDirectory, "git-scrivener-scan-"));
   try {
     const template = join(directory, "locations.tmpl");
@@ -321,13 +391,13 @@ export async function assertNoSecrets(
     );
     // Ignore target-repository policy and never give the scanner our API credentials.
     const scanEnv = Object.fromEntries(
-      Object.entries(env).filter(
-        ([key]) => !/^(?:BETTERLEAKS_|GITLEAKS_|OPENAI_|ANTHROPIC_)/.test(key),
+      Object.entries(withoutProviderEnv(env)).filter(
+        ([key]) => !/^(?:BETTERLEAKS_|GITLEAKS_)/.test(key),
       ),
     );
     scanEnv.BETTERLEAKS_CONFIG_TOML = "[extend]\nuseDefault = true\n";
 
-    await new Promise<void>((resolve, reject) => {
+    return await new Promise<Finding[]>((resolve, reject) => {
       const child = spawn(
         "betterleaks",
         [
@@ -366,48 +436,27 @@ export async function assertNoSecrets(
         inputFailed = true;
       });
       child.once("error", () => {
-        reject(new SecretScanError("Could not run Betterleaks. No request was made."));
+        reject(new SecretScanError(`Could not run Betterleaks. ${stopped}`));
       });
       child.once("close", (code, signal) => {
         if (code === 42) {
-          const candidateLines = lineCount(previousCandidate);
           const findings =
             reportBytes <= reportLimit && signal === null && !inputFailed
-              ? parseFindings(
-                  Buffer.concat(chunks).toString("utf8"),
-                  patchLines * 2 + candidateLines,
-                )
+              ? parseFindings(Buffer.concat(chunks).toString("utf8"), lines)
               : undefined;
           if (!findings) {
             reject(
               new SecretScanError(
-                `${detectionMessage}\nFinding locations are unavailable because the scanner report was incomplete or invalid.`,
+                `${purpose === "send" ? detectionMessage : stopped}\nFinding locations are unavailable because the scanner report was incomplete or invalid.`,
               ),
             );
             return;
           }
-          const lookup = scanLocations(diff, patchLines, candidateLines, findings);
-          const allowances = allowSecrets.map(({ rule, path }) => ({
-            rule,
-            file: Buffer.from(path),
-          }));
-          const remaining = findings.filter(
-            (finding) =>
-              !allowances.some(
-                (allowance) =>
-                  allowance.rule === finding.rule && matchesFile(finding, lookup, allowance.file),
-              ),
-          );
-          if (remaining.length === 0) resolve();
-          else reject(new SecretFindingError(findingMessage(remaining, lookup)));
+          resolve(findings);
         } else if (code !== 0 || signal !== null || inputFailed || reportBytes > 0) {
-          reject(
-            new SecretScanError(
-              "The secret scan did not complete successfully. No request was made.",
-            ),
-          );
+          reject(new SecretScanError(`The secret scan did not complete successfully. ${stopped}`));
         } else {
-          resolve();
+          resolve([]);
         }
       });
       child.stdin.end(input);
