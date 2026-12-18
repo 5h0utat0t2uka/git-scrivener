@@ -23,8 +23,8 @@ for (const [from, to] of [
     'provider === "openai" ? openaiSDK : anthropicSDK',
   ],
   ['  const { CommitCandidate } = await import("./candidate.ts");\n', ""],
-  ['      const { zodOutputFormat } = await import("@anthropic-ai/sdk/helpers/zod");\n', ""],
-  ['    const { zodTextFormat } = await import("openai/helpers/zod");\n', ""],
+  ['    const { zodOutputFormat } = await import("@anthropic-ai/sdk/helpers/zod");\n', ""],
+  ['  const { zodTextFormat } = await import("openai/helpers/zod");\n', ""],
 ] as const) {
   assert.ok(source.includes(from), `Baseline transformation no longer matches: ${from}`);
   source = source.replace(from, to);

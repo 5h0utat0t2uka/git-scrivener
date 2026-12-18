@@ -11,7 +11,7 @@ import {
 import {
   DEFAULT_ANTHROPIC_MODEL,
   DEFAULT_MODEL,
-  generateCandidate,
+  createCandidateGenerator,
   GenerationAborted,
   GenerationError,
   requireApiKey,
@@ -120,6 +120,12 @@ Files are never staged automatically. A commit requires explicit confirmation.`)
     }
     generationEnv[keyName] = key;
   }
+  const generateCandidate = createCandidateGenerator(snapshot.diff, {
+    ...settings,
+    env: generationEnv,
+    maxInputBytes: maxDiffBytes,
+    allowSecrets,
+  });
   async function generate(previousCandidate?: string) {
     await assertSnapshotUnchanged(snapshot);
     return terminal.progress(
@@ -127,12 +133,8 @@ Files are never staged automatically. A commit requires explicit confirmation.`)
       previousCandidate === undefined ? `Analyzed by ${settings.model}` : "Candidate regenerated",
       async (pause) =>
         assembleCommitMessage(
-          await generateCandidate(snapshot.diff, {
-            ...settings,
-            env: generationEnv,
+          await generateCandidate({
             ...(previousCandidate === undefined ? {} : { previousCandidate }),
-            maxInputBytes: maxDiffBytes,
-            allowSecrets,
             confirmSecrets: (message) =>
               pause(async () => {
                 terminal.error(message);

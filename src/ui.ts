@@ -199,25 +199,27 @@ export function createUi({
       let afterCarriageReturn = false;
       return {
         write(chunk: string) {
-          // Emit partial lines immediately, including prompts that have no trailing newline.
+          // Batch only this chunk. A prompt may be waiting for input without a final newline.
+          let formatted = "";
           for (const part of chunk.split(/(\r|\n)/)) {
             if (!part) continue;
             if (part === "\r") {
-              output.write("\r");
+              formatted += "\r";
               atLineStart = true;
               afterCarriageReturn = true;
             } else if (part === "\n") {
-              if (atLineStart && !afterCarriageReturn) output.write(guide);
-              output.write("\n");
+              if (atLineStart && !afterCarriageReturn) formatted += guide;
+              formatted += "\n";
               atLineStart = true;
               afterCarriageReturn = false;
             } else {
-              if (atLineStart) output.write(`${guide}  `);
-              output.write(part);
+              if (atLineStart) formatted += `${guide}  `;
+              formatted += part;
               atLineStart = false;
               afterCarriageReturn = false;
             }
           }
+          if (formatted) output.write(formatted);
         },
         finish() {
           if (!atLineStart || afterCarriageReturn) output.write("\n");

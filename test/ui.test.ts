@@ -577,6 +577,20 @@ test("Git output continues the timeline without extra gaps and preserves indenta
   assert.equal(plain.text(), "");
 });
 
+test("a large hook chunk takes one write and displays the trailing prompt immediately", (t) => {
+  const view = terminal(t);
+  const output = view.ui.commitOutput()!;
+  output.write("check passed\n".repeat(1000) + "Continue? ");
+  assert.equal(view.chunks.length, 1);
+  assert.equal(
+    stripVTControlCharacters(view.text()),
+    "│  check passed\n".repeat(1000) + "│  Continue? ",
+  );
+  output.write("yes\n");
+  output.finish();
+  assert.deepEqual(view.chunks.slice(1), ["yes\n"]);
+});
+
 test("commit output preserves hook colors and split escape sequences alongside the guide", (t) => {
   const view = terminal(t);
   const output = view.ui.commitOutput()!;
