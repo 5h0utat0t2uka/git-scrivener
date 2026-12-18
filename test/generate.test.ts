@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   DEFAULT_ANTHROPIC_MODEL,
   DEFAULT_MODEL,
+  createCandidateGenerator,
   generateCandidate,
   GenerationAborted,
   GenerationError,
@@ -64,6 +65,48 @@ function transport(payload: unknown = response(), status = 200) {
     return Response.json(payload, { status });
   };
   return { requests, fetch };
+}
+
+for (const provider of providers) {
+  test(`${provider} reuses its client and format only within one review`, async (t) => {
+    const repo = fixture(t, false);
+    const method =
+      provider === "openai"
+        ? t.mock.method((await import("openai")).OpenAI.Responses.prototype, "parse")
+        : t.mock.method((await import("@anthropic-ai/sdk")).Anthropic.Messages.prototype, "create");
+    const payload = provider === "openai" ? response() : anthropicResponse();
+    const first = transport(payload);
+    const second = transport(payload);
+    const env = { ...repo.env, ...credentials };
+    const generate = createCandidateGenerator(diff, { provider, env, fetch: first.fetch });
+    assert.deepEqual(await generate(), candidate);
+    await assert.rejects(
+      generate({ previousCandidate: credentials.OPENAI_API_KEY }),
+      /API key occurs/,
+    );
+    assert.deepEqual(await generate({ previousCandidate: "feat: read changes" }), candidate);
+
+    const next = createCandidateGenerator(diff, {
+      provider,
+      env: { ...env, OPENAI_API_KEY: "next-openai", ANTHROPIC_API_KEY: "next-anthropic" },
+      fetch: second.fetch,
+    });
+    assert.deepEqual(await next(), candidate);
+    assert.equal(first.requests.length, 2);
+    assert.equal(second.requests.length, 1);
+    assert.equal(second.requests[0]!.headers.get("authorization"), `Bearer next-${provider}`);
+
+    const calls = method.mock.calls;
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0]!.this, calls[1]!.this);
+    assert.notEqual(calls[0]!.this, calls[2]!.this);
+    const formats = calls.map(({ arguments: [body] }) =>
+      "messages" in body ? body.output_config?.format : body.text?.format,
+    );
+    assert.ok(formats[0]);
+    assert.equal(formats[0], formats[1]);
+    assert.notEqual(formats[0], formats[2]);
+  });
 }
 
 test("uses Responses, strict structured output, a fixed endpoint, and separate instructions", async (t) => {
@@ -198,22 +241,22 @@ test("both providers generate and regenerate Japanese messages while preserving 
     footers: [{ token: "Refs", separator: ":", value: "#123" }],
   };
   for (const provider of providers) {
+    const mock = transport(
+      provider === "openai"
+        ? response(JSON.stringify(japanese))
+        : anthropicResponse(JSON.stringify(japanese)),
+    );
+    const generate = createCandidateGenerator(diff, {
+      provider,
+      language: "ja",
+      model: "structured-output-model",
+      env: { ...repo.env, ...credentials },
+      fetch: mock.fetch,
+      temporaryDirectory: repo.cwd,
+    });
     for (const previousCandidate of [undefined, "feat: read staged changes"]) {
-      const mock = transport(
-        provider === "openai"
-          ? response(JSON.stringify(japanese))
-          : anthropicResponse(JSON.stringify(japanese)),
-      );
-      const result = await generateCandidate(diff, {
-        provider,
-        language: "ja",
-        model: "structured-output-model",
-        ...(previousCandidate === undefined ? {} : { previousCandidate }),
-        env: { ...repo.env, ...credentials },
-        fetch: mock.fetch,
-        temporaryDirectory: repo.cwd,
-      });
-      const body = JSON.parse(await mock.requests[0]!.text());
+      const result = await generate(previousCandidate === undefined ? {} : { previousCandidate });
+      const body = JSON.parse(await mock.requests.at(-1)!.text());
       const instructions = provider === "openai" ? body.instructions : body.system;
       const input = provider === "openai" ? body.input[0].content : body.messages[0].content;
       assert.match(instructions, /candidate in Japanese/);
@@ -530,17 +573,17 @@ test(
     const flagged = `+token = "${token}"\n`;
     for (const provider of providers) {
       const mock = transport(provider === "openai" ? response() : anthropicResponse());
-      const options = {
+      const generate = createCandidateGenerator(flagged, {
         provider,
         env: { ...repo.env, ...credentials },
         fetch: mock.fetch,
         temporaryDirectory: repo.cwd,
-        previousCandidate: `feat: replace ${token}`,
-      };
-      await assert.rejects(generateCandidate(flagged, options), SecretFindingError);
+      });
+      const previousCandidate = `feat: replace ${token}`;
+      await assert.rejects(generate({ previousCandidate }), SecretFindingError);
       await assert.rejects(
-        generateCandidate(flagged, {
-          ...options,
+        generate({
+          previousCandidate,
           confirmSecrets: async () => false,
         }),
         GenerationAborted,
@@ -550,8 +593,8 @@ test(
       for (let attempt = 0; attempt < 2; attempt++) {
         const approval = Promise.withResolvers<boolean>();
         const prompted = Promise.withResolvers<void>();
-        const pending = generateCandidate(flagged, {
-          ...options,
+        const pending = generate({
+          previousCandidate,
           confirmSecrets: async (message) => {
             assert.match(message, /github-pat/);
             assert.match(message, /previous candidate/);
@@ -569,10 +612,10 @@ test(
         const input = provider === "openai" ? body.input[0].content : body.messages[0].content;
         assert.deepEqual(JSON.parse(input), {
           diff: flagged,
-          previousCandidate: options.previousCandidate,
+          previousCandidate,
         });
       }
-      await assert.rejects(generateCandidate(flagged, options), SecretFindingError);
+      await assert.rejects(generate({ previousCandidate }), SecretFindingError);
       assert.equal(mock.requests.length, 2, "approval is never remembered");
     }
   },

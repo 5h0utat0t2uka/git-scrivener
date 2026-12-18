@@ -240,3 +240,32 @@ To repeat the standard CLI cases, save the baseline build's `dist/` and `package
 pnpm build
 node test/benchmark.ts .benchmarks/phase3/runtime.json before=.benchmarks/phase3/base/dist/cli.js after=dist/cli.js
 ```
+
+## Regeneration and Git hook output
+
+Compared with `f8f3dd9` on Linux x86_64 using Node.js 26.15.1, Git 2.56.1 and Betterleaks 1.10.1. All figures below are medians with alternating variant order.
+
+### Regenerating a candidate
+
+The CLI prepares the selected provider's client, instructions and structured output format once per review after the first successful scan or explicit approval. Each attempt builds a fresh input and repeats the byte limit, API key and Betterleaks checks. A finding still requires approval on each request. A new review creates a separate client and format.
+
+| Provider | After scan, before | After scan, updated | Including scan, before | Including scan, updated |
+| --- | ---: | ---: | ---: | ---: |
+| OpenAI | 1.275 ms | 0.503 ms | 61.66 ms | 60.07 ms |
+| Anthropic | 1.018 ms | 0.430 ms | 59.81 ms | 59.24 ms |
+
+Each variant generated one initial candidate, warmed up with five regenerations, then ran 40 regenerations in the same Node process. Each call used the same one-line replacement and a different previous candidate. The timer covered the generator call, with a second timestamp immediately after the real scanner and its cleanup finished. Both SDKs used a mock HTTP transport. The runner verified each outgoing input and the parsed candidate.
+
+Post-scan work took less time in all 40 pairs for each provider. With scanning included, the updated version was faster in 24 of 40 OpenAI pairs and 22 of 40 Anthropic pairs. Scanner variance is large relative to these savings. The measurements exclude Git state checks, terminal interaction and network latency.
+
+### Rendering Git hook output
+
+The interactive renderer sends each nonempty incoming chunk to the output stream in one write. It flushes partial lines immediately so a hook can prompt for input. Plain mode continues to use the inherited terminal descriptors.
+
+| Distribution of 1,000 lines | Writes before | Writes after | Time before | Time after |
+| --- | ---: | ---: | ---: | ---: |
+| One chunk | 3,000 | 1 | 0.534 ms | 0.118 ms |
+| 10 chunks | 3,000 | 10 | 0.447 ms | 0.117 ms |
+| 1,000 chunks | 3,000 | 1,000 | 0.529 ms | 0.407 ms |
+
+Each case used 20 warmups and 100 samples of `check passed\n` repeated 1,000 times. The timer covered `write` and `finish` with a synchronous in-memory Node writable. Counts refer to stream writes. Actual terminal rendering and hook execution depend on the environment. Output bytes matched the baseline for all three cases and for 1,000 seeded sequences mixing partial lines, CR/LF, ANSI escapes and Unicode.

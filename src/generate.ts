@@ -62,28 +62,56 @@ If previousCandidate is present, produce another accurate candidate with differe
 }
 
 interface GenerationOptions extends Partial<GenerationSettings> {
-  previousCandidate?: string;
   env?: NodeJS.ProcessEnv;
   maxInputBytes?: number;
   temporaryDirectory?: string;
   fetch?: typeof globalThis.fetch;
   allowSecrets?: readonly SecretAllowance[];
+}
+
+interface AttemptOptions {
+  previousCandidate?: string;
   confirmSecrets?: (message: string) => Promise<boolean>;
 }
 
 export async function generateCandidate(
   diff: string,
-  options: GenerationOptions = {},
+  options: GenerationOptions & AttemptOptions = {},
 ): Promise<CommitCandidate> {
-  const { provider, language, model } = resolveGenerationSettings(options);
-  const {
-    previousCandidate,
-    env = process.env,
-    maxInputBytes = DEFAULT_MAX_DIFF_BYTES,
-    temporaryDirectory,
-    fetch = globalThis.fetch,
-  } = options;
+  return createCandidateGenerator(diff, options)(options);
+}
+
+// A generator belongs to one review. Credentials, transport and schema never cross sessions.
+export function createCandidateGenerator(diff: string, options: GenerationOptions = {}) {
+  const settings = resolveGenerationSettings(options);
+  const { provider } = settings;
+  const env = { ...(options.env ?? process.env) };
   const apiKey = requireApiKey(provider, env);
+  const fetch = options.fetch ?? globalThis.fetch;
+  let sdk: ProviderSdk | undefined;
+  let request: ReturnType<typeof prepareRequest> | undefined;
+
+  return async (attempt: AttemptOptions = {}): Promise<CommitCandidate> => {
+    const input = await checkedInput(diff, env, options, attempt);
+    // Only initialize after a successful scan. Never cache the input, response or approval.
+    sdk ??= provider === "openai" ? await import("openai") : await import("@anthropic-ai/sdk");
+    try {
+      request ??= prepareRequest(sdk, settings, apiKey, fetch);
+      const send = await request;
+      return await send(input);
+    } catch (error) {
+      throw generationError(error, sdk, provider);
+    }
+  };
+}
+
+async function checkedInput(
+  diff: string,
+  env: NodeJS.ProcessEnv,
+  options: GenerationOptions,
+  { previousCandidate, confirmSecrets }: AttemptOptions,
+) {
+  const { maxInputBytes = DEFAULT_MAX_DIFF_BYTES, temporaryDirectory } = options;
   if (!diff.trim()) {
     throw new GenerationError("Cannot generate a message for an empty diff.");
   }
@@ -113,30 +141,37 @@ export async function generateCandidate(
       ...(options.allowSecrets === undefined ? {} : { allowSecrets: options.allowSecrets }),
     });
   } catch (error) {
-    if (!(error instanceof SecretFindingError) || !options.confirmSecrets) throw error;
-    if ((await options.confirmSecrets(error.message)) !== true) throw new GenerationAborted();
+    if (!(error instanceof SecretFindingError) || !confirmSecrets) throw error;
+    if ((await confirmSecrets(error.message)) !== true) throw new GenerationAborted();
   }
+  return input;
+}
 
-  const providerName = provider === "openai" ? "OpenAI" : "Anthropic";
+type ProviderSdk = typeof import("openai") | typeof import("@anthropic-ai/sdk");
+
+async function prepareRequest(
+  sdk: ProviderSdk,
+  { language, model }: GenerationSettings,
+  apiKey: string,
+  fetch: typeof globalThis.fetch,
+) {
   const instructions = generationInstructions(language);
-  // No SDK, provider helper, or schema runtime is loaded before the safety checks.
-  const sdk = provider === "openai" ? await import("openai") : await import("@anthropic-ai/sdk");
   const { CommitCandidate } = await import("./candidate.ts");
-  try {
-    if ("Anthropic" in sdk) {
-      const { zodOutputFormat } = await import("@anthropic-ai/sdk/helpers/zod");
-      const client = new sdk.Anthropic({
-        apiKey,
-        authToken: null,
-        baseURL: "https://api.anthropic.com",
-        logLevel: "off",
-        openTelemetry: false,
-        maxRetries: 0,
-        timeout: 60_000,
-        fetch,
-        fetchOptions: { redirect: "error" },
-      });
-      const format = zodOutputFormat(CommitCandidate);
+  if ("Anthropic" in sdk) {
+    const { zodOutputFormat } = await import("@anthropic-ai/sdk/helpers/zod");
+    const client = new sdk.Anthropic({
+      apiKey,
+      authToken: null,
+      baseURL: "https://api.anthropic.com",
+      logLevel: "off",
+      openTelemetry: false,
+      maxRetries: 0,
+      timeout: 60_000,
+      fetch,
+      fetchOptions: { redirect: "error" },
+    });
+    const format = zodOutputFormat(CommitCandidate);
+    return async (input: string) => {
       // Inspect the stop reason before parsing: refusals and truncated responses may not be JSON.
       const response = await client.messages.create({
         model,
@@ -158,17 +193,20 @@ export async function generateCandidate(
         throw new GenerationError("Anthropic did not return a structured commit candidate.");
       }
       return format.parse(blocks[0].text);
-    }
-    const { zodTextFormat } = await import("openai/helpers/zod");
-    const client = new sdk.OpenAI({
-      apiKey,
-      baseURL: "https://api.openai.com/v1",
-      logLevel: "off",
-      maxRetries: 0,
-      timeout: 60_000,
-      fetch,
-      fetchOptions: { redirect: "error" },
-    });
+    };
+  }
+  const { zodTextFormat } = await import("openai/helpers/zod");
+  const client = new sdk.OpenAI({
+    apiKey,
+    baseURL: "https://api.openai.com/v1",
+    logLevel: "off",
+    maxRetries: 0,
+    timeout: 60_000,
+    fetch,
+    fetchOptions: { redirect: "error" },
+  });
+  const format = zodTextFormat(CommitCandidate, "commit_candidate");
+  return async (input: string) => {
     const response = await client.responses.parse({
       model,
       store: false,
@@ -176,7 +214,7 @@ export async function generateCandidate(
       max_output_tokens: 4096,
       instructions,
       input: [{ role: "user", content: input }],
-      text: { format: zodTextFormat(CommitCandidate, "commit_candidate") },
+      text: { format },
     });
     if (response.status !== "completed") {
       throw new GenerationError("OpenAI did not complete the response. No candidate was accepted.");
@@ -193,32 +231,37 @@ export async function generateCandidate(
       throw new GenerationError("OpenAI did not return a structured commit candidate.");
     }
     return response.output_parsed;
-  } catch (error) {
-    if (error instanceof GenerationError) throw error;
-    if (error instanceof sdk.APIConnectionTimeoutError) {
-      throw new GenerationError(
-        `The ${providerName} request timed out. No candidate was accepted.`,
+  };
+}
+
+function generationError(
+  error: unknown,
+  sdk: ProviderSdk,
+  provider: GenerationSettings["provider"],
+): GenerationError {
+  const providerName = provider === "openai" ? "OpenAI" : "Anthropic";
+  if (error instanceof GenerationError) return error;
+  if (error instanceof sdk.APIConnectionTimeoutError) {
+    return new GenerationError(`The ${providerName} request timed out. No candidate was accepted.`);
+  }
+  if (error instanceof sdk.APIConnectionError) {
+    return new GenerationError(`Could not connect to ${providerName}. No candidate was accepted.`);
+  }
+  if (error instanceof sdk.APIError) {
+    const status = error.status;
+    if (status === 401)
+      return new GenerationError(`${providerName} rejected the API credentials (HTTP 401).`);
+    if (status === 429)
+      return new GenerationError(`${providerName} rate or quota limit reached (HTTP 429).`);
+    if (status === 400 || status === 404) {
+      return new GenerationError(
+        `${providerName} rejected the request. Check that the model is available and supports ${provider === "openai" ? "Responses" : "Messages"} and Structured Outputs.`,
       );
     }
-    if (error instanceof sdk.APIConnectionError) {
-      throw new GenerationError(`Could not connect to ${providerName}. No candidate was accepted.`);
-    }
-    if (error instanceof sdk.APIError) {
-      const status = error.status;
-      if (status === 401)
-        throw new GenerationError(`${providerName} rejected the API credentials (HTTP 401).`);
-      if (status === 429)
-        throw new GenerationError(`${providerName} rate or quota limit reached (HTTP 429).`);
-      if (status === 400 || status === 404) {
-        throw new GenerationError(
-          `${providerName} rejected the request. Check that the model is available and supports ${provider === "openai" ? "Responses" : "Messages"} and Structured Outputs.`,
-        );
-      }
-      throw new GenerationError(`The ${providerName} request failed. No candidate was accepted.`);
-    }
-    // Do not expose SDK error bodies, invalid JSON, or Zod issues: they may echo input.
-    throw new GenerationError(
-      `${providerName} returned an invalid response. No candidate was accepted.`,
-    );
+    return new GenerationError(`The ${providerName} request failed. No candidate was accepted.`);
   }
+  // Do not expose SDK error bodies, invalid JSON, or Zod issues: they may echo input.
+  return new GenerationError(
+    `${providerName} returned an invalid response. No candidate was accepted.`,
+  );
 }
