@@ -13,7 +13,7 @@ import {
 import { readStagedSnapshot } from "../src/git.ts";
 import { fixture } from "./fixture.ts";
 
-function reportingScanner(t: TestContext, report: string, exitCode = 42) {
+function reportingScanner(t: TestContext, report: string, exitCode = 42, expectedInput?: string) {
   const repo = fixture(t, false);
   repo.write(
     "betterleaks",
@@ -29,7 +29,10 @@ const template = args.find((arg) => arg.startsWith("--report-template=")).split(
 assert.equal(statSync(template).mode & 0o777, 0o600);
 assert.equal(statSync(process.cwd()).mode & 0o777, 0o700);
 assert.equal(readFileSync(template, "utf8"), '{{range .}}{{printf "%s\\\\t%d\\\\t%d\\\\n" .RuleID .StartLine .EndLine}}{{end}}');
-for await (const chunk of process.stdin) {}
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const expected = ${JSON.stringify(expectedInput)};
+if (expected !== undefined) assert.deepEqual(Buffer.concat(chunks), Buffer.from(expected));
 process.stderr.write("PRIVATE_SCANNER_LOG");
 process.stdout.write(${JSON.stringify(report)});
 process.exitCode = ${exitCode};
@@ -76,6 +79,76 @@ test("accepts ordinary text and removes its temporary directory", async (t) => {
     temporaryDirectory: repo.cwd,
   });
   assert.deepEqual(readdirSync(repo.cwd), []);
+});
+
+test("preserves scanner input bytes and strips just one diff prefix after each LF", async (t) => {
+  const previousCandidate = "feat: 説明\n\n+unchanged\n";
+  const diff = "+日本語\r\n-😀\n  keep\n+++ b/x\n--- a/x\n\n+\n-\n \nno\r+prefix\u2028-keep\n";
+  const normalized = "日本語\r\n😀\n keep\n++ b/x\n-- a/x\n\n\n\n\nno\r+prefix\u2028-keep\n";
+  const repo = reportingScanner(t, "", 0, [diff, previousCandidate, normalized].join("\n"));
+  await assertNoSecrets(diff, { env: repo.env, temporaryDirectory: repo.cwd, previousCandidate });
+});
+
+test("maps out-of-order, overlapping findings in both copies across a large hunk", async (t) => {
+  const count = 100_000;
+  const diff = [
+    "diff --git a/file b/file",
+    "--- /dev/null",
+    "+++ b/file",
+    `@@ -0,0 +1,${count} @@`,
+    "+ab\n".repeat(count),
+  ].join("\n");
+  const last = count + 4;
+  const patchLines = last + 1; // The diff ends with LF.
+  const offset = patchLines + 3; // Three previous-candidate lines.
+  const finalLine = offset + patchLines;
+  const report =
+    [
+      `rule\t${offset + last - 1}\t${offset + last}`,
+      `rule\t${last - 2}\t${last - 1}`,
+      "rule\t5\t5",
+      `rule\t${offset}\t${offset}`,
+      `rule\t${finalLine}\t${finalLine}`,
+    ].join("\n") + "\n";
+  const repo = reportingScanner(t, report);
+  await assert.rejects(
+    assertNoSecrets(diff, {
+      env: repo.env,
+      temporaryDirectory: repo.cwd,
+      previousCandidate: "feat: test\n\nbody",
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof SecretFindingError);
+      assert.deepEqual(error.message.split("\n").slice(1, -1), [
+        "rule — file:1 (added, staged)",
+        "rule — file:99998-100000 (added, staged)",
+        "rule — previous candidate:3 (message line)",
+        "rule — staged diff:100005 (patch line)",
+      ]);
+      return true;
+    },
+  );
+});
+
+test("one allowance must cover every line, even across input sections and renamed paths", async (t) => {
+  const diff = "diff --git a/old b/new\n--- a/old\n+++ b/new\n@@ -1 +1 @@\n-a\n+b";
+  // Include a rename, a range crossing into the empty previous candidate, and its next boundary.
+  const repo = reportingScanner(t, "rename\t5\t6\nedge\t6\t8\n");
+  await assert.rejects(
+    assertNoSecrets(diff, {
+      env: repo.env,
+      temporaryDirectory: repo.cwd,
+      allowSecrets: parseSecretAllowances(["rename:old", "rename:new", "edge:new"]),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof SecretFindingError);
+      assert.match(error.message, /rename — old:1/);
+      assert.match(error.message, /rename — new:1/);
+      assert.match(error.message, /edge — previous candidate:1/);
+      assert.match(error.message, /edge — staged diff:1/);
+      return true;
+    },
+  );
 });
 
 test("does not pass either provider's API key to the scanner", async (t) => {

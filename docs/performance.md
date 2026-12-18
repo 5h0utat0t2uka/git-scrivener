@@ -171,3 +171,28 @@ For message validation, the previous trailing-newline regex could retry at every
 | 32,000 | 2,328.4 ms | 3.29 ms |
 
 These inputs exercise an extreme case within the 64 KiB message limit. At 20 newlines both versions took less than 0.02 ms.
+
+## Secret scanning
+
+Compared `assertNoSecrets` at `7b7961a` with the buffered implementation on Linux x86_64 using Node.js 26.15.1 and Betterleaks 1.10.1. Both versions send the original patch, previous candidate, and prefix-stripped patch to a single Betterleaks process. The new implementation writes these sections into one buffer, then maps only the patch lines covered by reported findings. Both patch copies share the same mapping.
+
+| Synthetic input | Time before | Time after | Node peak RSS before | Node peak RSS after |
+| --- | ---: | ---: | ---: | ---: |
+| 50 added lines, clean | 64.8 ms | 65.4 ms | 74.8 MiB | 74.8 MiB |
+| 200,000 added lines, clean | 132.1 ms | 82.5 ms | 109.7 MiB | 80.2 MiB |
+| 200,000 added lines, finding on the last line | 186.5 ms | 102.3 ms | 148.0 MiB | 84.0 MiB |
+| 200,000 added lines, finding only in the previous candidate | 193.5 ms | 88.2 ms | 147.3 MiB | 80.6 MiB |
+
+Each cell is the median of ten fresh Node processes per variant after two warmups, alternating variant order. Elapsed time includes input preparation, temporary files, real Betterleaks execution, report handling, and cleanup. Peak RSS covers the Node process including fixture setup and excludes the Betterleaks child. The runner verifies the expected finding location and checks that the synthetic token stays out of diagnostics. No Git commands or API calls are timed.
+
+The large fixtures use short lines to exercise per-line overhead within the default input limit. The small case showed little change. Results depend on line density, the number of lines covered by findings, and scanner startup cost.
+
+### Reproduce
+
+From a checkout containing the baseline commit, with Node.js 26 and Betterleaks on PATH:
+
+```sh
+mkdir -p .benchmarks/phase2/base/src
+git show 7b7961ac57b67b39b02e1166cd84504bfae1f276:src/secrets.ts > .benchmarks/phase2/base/src/secrets.ts
+node test/benchmark-scan.ts .benchmarks/phase2/scan.json .benchmarks/phase2/base/src/secrets.ts src/secrets.ts
+```
