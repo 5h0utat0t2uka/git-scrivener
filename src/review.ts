@@ -1,7 +1,7 @@
 import { EditorError } from "./edit.ts";
 import { GenerationAborted, GenerationError } from "./generate.ts";
 import { MessageValidationError, validateCommitMessage } from "./message.ts";
-import { SecretScanError } from "./secrets.ts";
+import { assertNoMessageKey, SecretScanError } from "./secrets.ts";
 import { RepositoryError } from "./git.ts";
 
 export class InteractionError extends Error {}
@@ -17,8 +17,14 @@ interface ReviewActions {
 export async function reviewCandidate(
   initialMessage: string,
   actions: ReviewActions,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<string | null> {
-  let message = validateCommitMessage(initialMessage).message;
+  function validatedCandidate(input: string) {
+    const message = validateCommitMessage(input).message;
+    assertNoMessageKey(message, env);
+    return message;
+  }
+  let message = validatedCandidate(initialMessage);
   while (true) {
     actions.display(message);
     const choice = (await actions.prompt())?.trim().toLowerCase() ?? "";
@@ -32,7 +38,7 @@ export async function reviewCandidate(
       const updated = ["e", "edit"].includes(choice)
         ? await actions.edit(message)
         : await actions.regenerate(message);
-      message = validateCommitMessage(updated).message;
+      message = validatedCandidate(updated);
     } catch (error) {
       if (error instanceof RepositoryError || error instanceof GenerationAborted) throw error;
       const known =

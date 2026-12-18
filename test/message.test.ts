@@ -149,7 +149,7 @@ test("rejects malformed breaking footers and empty footer values", () => {
 });
 
 test("rejects terminal control characters and messages over the separate byte safety limit", () => {
-  for (const code of [0, 13, 27, 127, 0x9b, 0x202e, 0x2066]) {
+  for (const code of [0, 13, 27, 127, 0x9b, 0x61c, 0x200f, 0x2028, 0x2029, 0x202e, 0x2066]) {
     assert.throws(
       () => validateCommitMessage(`fix: safe${String.fromCharCode(code)}text`),
       /control/,

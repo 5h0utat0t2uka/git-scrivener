@@ -107,3 +107,21 @@ test("invalid actions do not confirm and unexpected errors are not echoed", asyn
   assert.doesNotMatch(ui.errors.join("\n"), /PRIVATE_DATA/);
   assert.equal(ui.displayed.length, 3);
 });
+
+test("neither generated nor edited candidates can render runtime keys", async () => {
+  const env = { OPENAI_API_KEY: "test-local-openai", ANTHROPIC_API_KEY: "test-local-anthropic" };
+  for (const key of Object.values(env)) {
+    const bad = "fix: " + key;
+    const initial = actions(["confirm"]);
+    await assert.rejects(reviewCandidate(bad, initial, env), /contains an API key/);
+    assert.deepEqual(initial.displayed, []);
+    const ui = {
+      ...actions(["edit", "regenerate", "cancel"]),
+      edit: async () => bad,
+      regenerate: async () => bad,
+    };
+    assert.equal(await reviewCandidate("feat: original", ui, env), null);
+    assert.deepEqual(ui.displayed, Array(3).fill("feat: original"));
+    assert.equal(ui.errors.join("").includes(key), false);
+  }
+});

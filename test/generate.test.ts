@@ -719,3 +719,41 @@ test("handles a model refusal without echoing its contents", async (t) => {
     /OpenAI refused/,
   );
 });
+
+for (const provider of providers) {
+  test(`${provider} refuses ambient SDK headers without echoing them or changing process.env`, async (t) => {
+    const repo = fixture(t, false);
+    const name = provider === "openai" ? "OPENAI_CUSTOM_HEADERS" : "ANTHROPIC_CUSTOM_HEADERS";
+    const saved = process.env[name];
+    t.after(() => {
+      if (saved === undefined) delete process.env[name];
+      else process.env[name] = saved;
+    });
+    const mock = transport(provider === "openai" ? response() : anthropicResponse());
+    const options = { provider, fetch: mock.fetch, env: { ...repo.env, ...credentials } };
+    const generate = createCandidateGenerator(diff, options);
+    process.env[name] = "X-Local: PRIVATE_HEADER";
+    await assert.rejects(generate(), (error: unknown) => {
+      assert.ok(error instanceof GenerationError);
+      assert.ok(error.message.includes(name));
+      assert.doesNotMatch(error.message, /PRIVATE_HEADER/);
+      return true;
+    });
+    assert.equal(mock.requests.length, 0);
+    assert.equal(process.env[name], "X-Local: PRIVATE_HEADER");
+    const other = provider === "openai" ? "anthropic" : "openai";
+    const otherMock = transport(other === "openai" ? response() : anthropicResponse());
+    assert.deepEqual(
+      await generateCandidate(diff, { ...options, provider: other, fetch: otherMock.fetch }),
+      candidate,
+    );
+    assert.equal(otherMock.requests[0]?.headers.get("X-Local"), null);
+  });
+}
+
+test("a provider key cannot be sent or rendered as a model name", async () => {
+  await assert.rejects(
+    generateCandidate(diff, { env: credentials, model: credentials.ANTHROPIC_API_KEY }),
+    /model identifier contains an API key/,
+  );
+});

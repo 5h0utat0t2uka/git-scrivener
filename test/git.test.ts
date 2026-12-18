@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import test from "node:test";
-import { readStagedDiffBytes, readStagedSnapshot, RepositoryError } from "../src/git.ts";
+import {
+  assertSnapshotUnchanged,
+  readStagedDiffBytes,
+  readStagedSnapshot,
+  RepositoryError,
+} from "../src/git.ts";
 import { fixture } from "./fixture.ts";
 
 test("rejects a directory outside a Git working tree", async (t) => {
@@ -288,4 +293,71 @@ test("returns Git's summary for a staged binary file", async (t) => {
   repo.git(["add", "binary.dat"]);
   const snapshot = await readStagedSnapshot(repo);
   assert.match(snapshot.diff, /Binary files/);
+});
+
+test("inspection and rechecks keep provider settings out of every Git child", async (t) => {
+  const repo = fixture(t);
+  repo.write("file.txt", "staged text\n");
+  repo.git(["add", "file.txt"]);
+  const shell = repo.git(["var", "GIT_SHELL_PATH"]).trim();
+  repo.write(
+    "git",
+    [
+      "#!" + shell,
+      'test -z "$OPENAI_API_KEY$ANTHROPIC_API_KEY$OPENAI_CUSTOM_HEADERS$ANTHROPIC_AUTH_TOKEN" || exit 9',
+      'test -n "$GIT_INDEX_FILE" || exit 10',
+      'export PATH="$TEST_GIT_PATH"',
+      'exec git "$@"',
+    ].join("\n"),
+  );
+  chmodSync(join(repo.cwd, "git"), 0o700);
+  const env = {
+    ...repo.env,
+    TEST_GIT_PATH: repo.env.PATH,
+    PATH: repo.cwd + delimiter + repo.env.PATH,
+    GIT_INDEX_FILE: join(repo.cwd, ".git", "index"),
+    OPENAI_API_KEY: "test-openai",
+    ANTHROPIC_API_KEY: "test-anthropic",
+    OPENAI_CUSTOM_HEADERS: "X-Test: test",
+    ANTHROPIC_AUTH_TOKEN: "test-token",
+  };
+  const options = { cwd: repo.cwd, env };
+  const snapshot = await readStagedSnapshot(options);
+  assert.equal(await readStagedDiffBytes(options), snapshot.diffBytes);
+  await assertSnapshotUnchanged(snapshot, options);
+  assert.equal(env.OPENAI_API_KEY, "test-openai");
+  assert.equal(env.ANTHROPIC_AUTH_TOKEN, "test-token");
+});
+
+test("submodule settings cannot expand nested repository subjects or patches", async (t) => {
+  const repo = fixture(t);
+  const nested = join(repo.cwd, "library");
+  mkdirSync(nested);
+  const sub = (...args: string[]) => repo.git(["-C", nested, ...args]);
+  sub("init", "--template=", "-q");
+  sub("config", "user.name", "Submodule Test");
+  sub("config", "user.email", "test@example.invalid");
+  repo.write(".gitmodules", '[submodule "library"]\n\tpath = library\n\turl = ../library\n');
+  repo.git(["add", ".gitmodules"]);
+  for (const n of [1, 2]) {
+    repo.write("library/file.txt", "PRIVATE_CHANGE " + n + "\n");
+    sub("add", "file.txt");
+    sub("commit", "-m", "test: PRIVATE_SUBJECT " + n);
+    repo.git([
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      "160000," + sub("rev-parse", "HEAD").trim() + ",library",
+    ]);
+    if (n === 1) repo.git(["commit", "-m", "test: add submodule"]);
+  }
+  const expected = repo.git(["diff", "--cached", "--submodule=short"]);
+  assert.match(expected, /Subproject commit/);
+  for (const mode of ["diff", "log", "short"]) {
+    repo.git(["config", "diff.submodule", mode]);
+    const snapshot = await readStagedSnapshot(repo);
+    assert.equal(snapshot.diff, expected);
+    assert.doesNotMatch(snapshot.diff, /PRIVATE_/);
+    assert.equal(await readStagedDiffBytes(repo), Buffer.byteLength(expected));
+  }
 });

@@ -1,5 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
+import { withoutProviderEnv } from "./environment.ts";
 
 export const DEFAULT_MAX_DIFF_BYTES = 1024 * 1024;
 
@@ -25,6 +26,13 @@ interface GitOptions {
   overflowMessage?: string;
 }
 
+function inspectionContext(cwd: string, env: NodeJS.ProcessEnv): GitContext {
+  const gitEnv = withoutProviderEnv(env);
+  gitEnv.GIT_OPTIONAL_LOCKS = "0";
+  gitEnv.GIT_TERMINAL_PROMPT = "0";
+  return { cwd, env: gitEnv };
+}
+
 function runGit(args: string[], context: GitContext, options: GitOptions = {}) {
   return new Promise<{ code: number; stdout: Buffer }>((resolve, reject) => {
     execFile(
@@ -32,7 +40,7 @@ function runGit(args: string[], context: GitContext, options: GitOptions = {}) {
       ["--no-pager", ...args],
       {
         cwd: context.cwd,
-        env: { ...context.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+        env: context.env,
         encoding: "buffer",
         maxBuffer: options.maxBuffer ?? 64 * 1024,
         timeout: 30_000,
@@ -134,7 +142,7 @@ async function inspectStagedDiff(
     throw new RepositoryError("The diff limit must be a positive integer number of bytes.");
   }
 
-  const context = { cwd, env };
+  const context = inspectionContext(cwd, env);
   const before = await readState(context);
   const diffArgs = [
     "diff",
@@ -144,6 +152,8 @@ async function inspectStagedDiff(
     "--no-color",
     "--no-relative",
     "--ignore-submodules=none",
+    // Never expand another repository's history or files into the outgoing patch.
+    "--submodule=short",
   ];
   const revisions = before.head === null ? ["--"] : [before.head, "--"];
   const [patch, paths] = await Promise.allSettled([
@@ -198,7 +208,7 @@ export async function assertSnapshotUnchanged(
   snapshot: Pick<StagedSnapshot, "head" | "headRef" | "tree">,
   { cwd = process.cwd(), env = process.env }: Partial<GitContext> = {},
 ): Promise<void> {
-  const current = await readState({ cwd, env });
+  const current = await readState(inspectionContext(cwd, env));
   if (
     snapshot.head !== current.head ||
     snapshot.headRef !== current.headRef ||

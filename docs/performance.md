@@ -269,3 +269,29 @@ The interactive renderer sends each nonempty incoming chunk to the output stream
 | 1,000 chunks | 3,000 | 1,000 | 0.529 ms | 0.407 ms |
 
 Each case used 20 warmups and 100 samples of `check passed\n` repeated 1,000 times. The timer covered `write` and `finish` with a synchronous in-memory Node writable. Counts refer to stream writes. Actual terminal rendering and hook execution depend on the environment. Output bytes matched the baseline for all three cases and for 1,000 seeded sequences mixing partial lines, CR/LF, ANSI escapes and Unicode.
+
+## Security checks during review and commit
+
+Compared with `7efedf4` on Linux x86_64 using Node.js 26.15.1, Git 2.56.1 and Betterleaks 1.10.1. All timings are medians, with alternating variant order. The CLI runs one extra local Betterleaks scan on confirmation. Cancelling a review avoids this additional scan.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Read a staged snapshot | 24.62 ms | 24.36 ms |
+| Confirmed message through Git commit | 25.57 ms | 89.38 ms |
+| Render 1,000 plain text lines in one chunk | 0.121 ms | 0.114 ms |
+| Render 1,000 colored lines in one chunk | 0.120 ms | 0.167 ms |
+| Render 1,000 plain text lines in 1,000 chunks | 0.398 ms | 0.456 ms |
+
+Snapshot and commit measurements used 20 samples per variant after three warmups. Each sample used a fresh temporary repository with an existing commit, one staged text file, no hooks and no signing. The commit timer covered message validation, the new local scan, temporary files, state verification and Git. The new preflight check took 63.84 ms including scanner startup and cleanup. Each resulting message and committed tree matched the expected values. These measurements exclude provider requests.
+
+The interactive renderer used a synchronous in-memory writable with 20 warmups and 100 samples per variant. Each nonempty chunk of ordinary text or complete color sequences still took one stream write. An additional 1,000 randomized chunk boundaries preserved safe output including colors, CRLF, progress updates, Japanese text and prompts. Terminal commands outside the allowed styling subset are intentionally filtered. Plain mode now filters the combined Git output as well.
+
+Fresh-process measurements with `test/benchmark.ts` used three warmups and 20 samples per variant with the compile cache disabled. The generation cases used a real outgoing scan and mocked HTTP responses. Differences in these short runs are sensitive to system load.
+
+| CLI operation | Before | After |
+| --- | ---: | ---: |
+| `--help` | 41.26 ms | 42.45 ms |
+| `--version` | 41.69 ms | 44.02 ms |
+| `--check` | 74.88 ms | 73.77 ms |
+| OpenAI generation → cancel | 310.47 ms | 300.91 ms |
+| Anthropic generation → cancel | 293.45 ms | 292.30 ms |

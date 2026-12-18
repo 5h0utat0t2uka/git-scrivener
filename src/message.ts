@@ -27,16 +27,8 @@ export function validateCommitMessage(input: string) {
   }
   const message = stripTrailingNewlines(input.replace(/\r\n/g, "\n"));
   if (!message.trim()) throw new MessageValidationError("The commit message is empty.");
-  for (const character of message) {
-    const code = character.charCodeAt(0);
-    if (
-      (code < 0x20 && character !== "\n" && character !== "\t") ||
-      (code >= 0x7f && code <= 0x9f) ||
-      (code >= 0x202a && code <= 0x202e) ||
-      (code >= 0x2066 && code <= 0x2069)
-    ) {
-      throw new MessageValidationError("The commit message contains unsafe control characters.");
-    }
+  if (/[[\p{Cc}--[\t\n]]\p{Bidi_Control}\p{Zl}\p{Zp}]/v.test(message)) {
+    throw new MessageValidationError("The commit message contains unsafe control characters.");
   }
 
   const lines = message.split("\n");

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { MAX_MESSAGE_BYTES, MessageValidationError, validateCommitMessage } from "./message.ts";
+import { withoutProviderEnv } from "./environment.ts";
 
 const executeFile = promisify(execFile);
 export class EditorError extends Error {}
@@ -19,9 +20,7 @@ export async function editMessage(
   }: { cwd?: string; env?: NodeJS.ProcessEnv; temporaryDirectory?: string } = {},
 ): Promise<string> {
   const original = validateCommitMessage(message).message;
-  const editorEnv = { ...env };
-  delete editorEnv.OPENAI_API_KEY;
-  delete editorEnv.ANTHROPIC_API_KEY;
+  const editorEnv = withoutProviderEnv(env);
   let directory: string | undefined;
   try {
     const { stdout } = await executeFile("git", ["var", "GIT_EDITOR"], {

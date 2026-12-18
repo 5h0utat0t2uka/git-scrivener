@@ -61,6 +61,20 @@ let
     result: lib.filter (entry: lib.getName entry == "git-scrivener") result.config.home.packages;
   executable = result: lib.getExe' (lib.head (installed result)) "git-scrivener";
 
+  worktree = pkgs.runCommand "scrivener-test-worktree" { } ''
+    ${pkgs.git}/bin/git init --template= -q "$out/repo with space"
+    mkdir -p "$out/repo with space/subdir"
+    ${pkgs.git}/bin/git init --template= -q "$out/repo with space/other"
+  '';
+  # Attribute names cannot carry a store context. The runCommand below
+  # references the fixture directly so it remains a build dependency.
+  fixtureRoot = builtins.unsafeDiscardStringContext (toString worktree);
+  scoped = enabled {
+    allowSecretsByRepository = {
+      "${fixtureRoot}/repo with space" = [ "generic-password:literal'$(touch unexpected).txt" ];
+      "${fixtureRoot}/repo*" = [ "unused:example.txt" ];
+    };
+  };
   disabled = evaluate { };
   defaults = enabled { };
   japanese = enabled {
@@ -76,6 +90,10 @@ let
     model = "claude-test-model";
   };
   anthropicDefault = enabled { provider = "anthropic"; };
+  # Home Manager throws while evaluating a configuration with failed assertions.
+  invalidRoot = builtins.tryEval (valid (enabled {
+    allowSecretsByRepository."relative" = [ "unused:example.txt" ];
+  }));
   invalidProvider =
     builtins.tryEval
       (evaluate { provider = "other"; }).config.programs.git-scrivener.provider;
@@ -97,6 +115,8 @@ assert valid (evaluate {
   provider = "anthropic";
 });
 assert valid defaults && valid japanese && valid anthropic && valid anthropicDefault;
+assert valid scoped;
+assert !invalidRoot.success || !invalidRoot.value;
 assert !invalidProvider.success && !invalidLanguage.success;
 assert lib.all (result: !result.success) invalidModels;
 assert lib.all (result: lib.length (installed result) == 1) [
@@ -106,6 +126,20 @@ assert lib.all (result: lib.length (installed result) == 1) [
   anthropicDefault
 ];
 pkgs.runCommand "git-scrivener-home-manager-test" { nativeBuildInputs = [ nodejs ]; } ''
+  (
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory
+    export GIT_CONFIG_VALUE_0="${worktree}/repo with space"
+    export OPENAI_API_KEY=test-openai-key ANTHROPIC_API_KEY=test-anthropic-key
+    cd "${worktree}/repo with space/subdir"
+    ${executable scoped} --allow-secret cli:sample.txt
+  ) > scoped.json
+  (
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory
+    export GIT_CONFIG_VALUE_0="${worktree}/repo with space/other"
+    cd "${worktree}/repo with space/other"
+    ${executable scoped}
+  ) > other.json
+  ${executable scoped} > outside.json
   ${executable defaults} > defaults.json
   ${executable japanese} > japanese.json
   ${executable anthropic} > anthropic.json
@@ -126,6 +160,12 @@ pkgs.runCommand "git-scrivener-home-manager-test" { nativeBuildInputs = [ nodejs
     provider: 'openai', language: 'en', 'exit-code': '0',
     openaiKey: false, anthropicKey: false,
   });
+  assert.deepEqual(read('scoped'), {
+    ...read('defaults'), openaiKey: true, anthropicKey: true,
+    'allow-secret': ["generic-password:literal'$(touch unexpected).txt", "cli:sample.txt"],
+  });
+  assert.deepEqual(read('other'), read('defaults'));
+  assert.deepEqual(read('outside'), read('defaults'));
   assert.deepEqual(read('japanese'), {
     provider: 'openai', language: 'ja', model: "test-model'$(touch unexpected)",
     'exit-code': '0', openaiKey: false, anthropicKey: false,

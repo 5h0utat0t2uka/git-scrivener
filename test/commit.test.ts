@@ -380,3 +380,41 @@ test("rejects an invalid confirmed message before starting git commit", async (t
   );
   repo.git(["rev-parse", "--verify", "--quiet", "HEAD"], { status: 1 });
 });
+
+test("a runtime key, scanner finding or scanner failure prevents Git from receiving the message", async (t) => {
+  const repo = fixture(t);
+  repo.write("file.txt", "staged\n");
+  repo.git(["add", "file.txt"]);
+  const snapshot = await readStagedSnapshot(repo);
+  const token = "ghp_" + "aB3dE5gH7jK9mN2pQ4sT6vW8xY0zA1bC3dE5";
+  const env = {
+    ...repo.env,
+    OPENAI_API_KEY: "test-openai-key",
+    ANTHROPIC_API_KEY: "test-anthropic-key",
+  };
+  const opts = {
+    ...repo,
+    env,
+    temporaryDirectory: repo.cwd,
+    onReady: () => assert.fail("must not start Git"),
+  };
+  for (const key of [env.OPENAI_API_KEY, env.ANTHROPIC_API_KEY]) {
+    await assert.rejects(commitCandidate("fix: " + key, snapshot, opts), /contains an API key/);
+  }
+  await assert.rejects(
+    commitCandidate("fix: message\n\n" + token, snapshot, opts),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /github-pat — commit message:3/);
+      assert.equal(error.message.includes(token), false);
+      return true;
+    },
+  );
+  await assert.rejects(
+    commitCandidate("fix: text", snapshot, { ...opts, env: { ...env, PATH: repo.cwd } }),
+    /Could not run Betterleaks. No commit/,
+  );
+  assert.equal(repo.git(["write-tree"]).trim(), snapshot.tree);
+  repo.git(["rev-parse", "--verify", "--quiet", "HEAD"], { status: 1 });
+  assert.ok(!readdirSync(repo.cwd).some((file) => file.startsWith("git-scrivener-")));
+});

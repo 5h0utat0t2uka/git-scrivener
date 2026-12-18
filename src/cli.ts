@@ -18,8 +18,8 @@ import {
   resolveGenerationSettings,
 } from "./generate.ts";
 import { assembleCommitMessage, MessageValidationError } from "./message.ts";
-import { parseSecretAllowances, SecretScanError } from "./secrets.ts";
-import { editMessage } from "./edit.ts";
+import { parseSecretAllowances, SecretFindingError, SecretScanError } from "./secrets.ts";
+import { editMessage, EditorError } from "./edit.ts";
 import { InteractionError, reviewCandidate } from "./review.ts";
 import { commitCandidate, CommitError } from "./commit.ts";
 
@@ -147,26 +147,46 @@ Files are never staged automatically. A commit requires explicit confirmation.`)
         ),
     );
   }
-  const candidate = await generate();
-  const accepted = await reviewCandidate(candidate, {
-    prompt: terminal.prompt,
-    display: terminal.display,
-    reportError: terminal.error,
-    edit: (message) => editMessage(message),
-    regenerate: generate,
-  });
-  if (accepted === null) {
-    terminal.cancel();
+  let candidate = await generate();
+  while (true) {
+    const accepted = await reviewCandidate(
+      candidate,
+      {
+        prompt: terminal.prompt,
+        display: terminal.display,
+        reportError: terminal.error,
+        edit: (message) => editMessage(message),
+        regenerate: generate,
+      },
+      generationEnv,
+    );
+    if (accepted === null) {
+      terminal.cancel();
+      return;
+    }
+    const commitOutput = terminal.commitOutput();
+    try {
+      await commitCandidate(accepted, snapshot, {
+        env: generationEnv,
+        onReady: () => terminal.step("Committing with Git"),
+        onOutput: commitOutput.write,
+        outputIsTTY: commitOutput.color && process.stdout.isTTY,
+      });
+    } catch (error) {
+      if (!(error instanceof SecretFindingError)) throw error;
+      terminal.error(error.message);
+      if (!(await terminal.editBlockedMessage())) {
+        terminal.cancel();
+        return;
+      }
+      candidate = await editMessage(accepted);
+      continue;
+    } finally {
+      commitOutput.finish();
+    }
+    terminal.finish("Commit created.", true);
     return;
   }
-  terminal.step("Committing with Git");
-  const commitOutput = terminal.commitOutput();
-  try {
-    await commitCandidate(accepted, snapshot, commitOutput ? { onOutput: commitOutput.write } : {});
-  } finally {
-    commitOutput?.finish();
-  }
-  terminal.finish("Commit created.", true);
 }
 
 try {
@@ -178,6 +198,7 @@ try {
     error instanceof SecretScanError ||
     error instanceof MessageValidationError ||
     error instanceof InteractionError ||
+    error instanceof EditorError ||
     error instanceof CommitError
       ? error.message
       : "An unexpected error occurred.";

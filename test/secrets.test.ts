@@ -6,6 +6,7 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 import {
   assertNoSecrets,
+  assertSafeCommitMessage,
   parseSecretAllowances,
   SecretFindingError,
   SecretScanError,
@@ -491,4 +492,28 @@ test("real scanner reports staged line numbers past input chunks despite later w
     },
   );
   assert.equal(repo.git(["ls-files", "--stage", "-z"]), index);
+});
+
+test("the final scan checks only the final message and cannot authorize a partial report", async (t) => {
+  const message = "feat: update 日本語\n\nPRIVATE_TEXT";
+  for (const [report, code] of [
+    ["", 0],
+    ["rule-id\t3\t3\n", 42],
+    ["broken", 42],
+    ["", 2],
+  ] as const) {
+    const repo = reportingScanner(t, report, code, message + "\n");
+    const pending = assertSafeCommitMessage(message, repo.env, repo.cwd);
+    if (code === 0) await pending;
+    else
+      await assert.rejects(pending, (error: unknown) => {
+        assert.ok(error instanceof SecretScanError);
+        assert.equal(error instanceof SecretFindingError, report.startsWith("rule-id"));
+        assert.match(error.message, /No commit was created/);
+        assert.doesNotMatch(error.message, /PRIVATE_|broken|No request/);
+        if (report.startsWith("rule-id")) assert.match(error.message, /rule-id — commit message:3/);
+        return true;
+      });
+    assert.deepEqual(readdirSync(repo.cwd), ["betterleaks"]);
+  }
 });
