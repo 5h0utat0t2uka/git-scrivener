@@ -111,15 +111,44 @@ function patchPath(
   return { path: display, file };
 }
 
-function diffLocations(lines: string[]): Location[] {
+// Betterleaks reads the original patch, the previous candidate and a second
+// copy without diff prefixes. Only LF starts a new line, including after CRLF.
+function scanInput(diff: string, previousCandidate: string) {
+  const patchBytes = Buffer.byteLength(diff);
+  const bytes = Buffer.alloc(2 * patchBytes + Buffer.byteLength(previousCandidate) + 2);
+  let end = bytes.write(diff);
+  bytes[end++] = 0x0a;
+  end += bytes.write(previousCandidate, end);
+  bytes[end++] = 0x0a;
+
+  let patchLines = 1;
+  let lineStart = true;
+  for (let i = 0; i < patchBytes; i++) {
+    const byte = bytes[i]!;
+    // Drop exactly one ASCII space, plus or minus. Keep all line breaks and UTF-8 bytes.
+    if (!lineStart || (byte !== 0x20 && byte !== 0x2b && byte !== 0x2d)) bytes[end++] = byte;
+    lineStart = byte === 0x0a;
+    if (lineStart) patchLines++;
+  }
+  return { input: bytes.subarray(0, end), patchLines };
+}
+
+function lineCount(text: string) {
+  let count = 1;
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) count++;
+  return count;
+}
+
+// Advance the hunk counters on every line, allocating locations only for reported lines.
+function createPatchReader() {
   let oldPath: ReturnType<typeof patchPath>;
   let newPath: ReturnType<typeof patchPath>;
   let oldLine = 0;
   let newLine = 0;
   let oldRemaining = 0;
   let newRemaining = 0;
-  return lines.map((line, index) => {
-    const fallback = { path: "staged diff", file: undefined, line: index + 1, kind: "patch line" };
+
+  return (line: string, capture: boolean): Location | undefined => {
     if (line.startsWith("diff --git ")) {
       oldPath = newPath = undefined;
       oldRemaining = newRemaining = 0;
@@ -128,21 +157,27 @@ function diffLocations(lines: string[]): Location[] {
       if (line.startsWith("-") && oldRemaining > 0) {
         oldRemaining--;
         oldLine++;
-        return oldPath ? { ...oldPath, line: oldLine - 1, kind: "removed, HEAD" } : fallback;
+        return capture && oldPath
+          ? { ...oldPath, line: oldLine - 1, kind: "removed, HEAD" }
+          : undefined;
       }
       if (line.startsWith("+") && newRemaining > 0) {
         newRemaining--;
         newLine++;
-        return newPath ? { ...newPath, line: newLine - 1, kind: "added, staged" } : fallback;
+        return capture && newPath
+          ? { ...newPath, line: newLine - 1, kind: "added, staged" }
+          : undefined;
       }
       if (line.startsWith(" ") && oldRemaining > 0 && newRemaining > 0) {
         oldRemaining--;
         newRemaining--;
         oldLine++;
         newLine++;
-        return newPath ? { ...newPath, line: newLine - 1, kind: "context, staged" } : fallback;
+        return capture && newPath
+          ? { ...newPath, line: newLine - 1, kind: "context, staged" }
+          : undefined;
       }
-      if (line.startsWith("\\")) return fallback; // No newline at end of file.
+      if (line.startsWith("\\")) return; // No newline at end of file.
       oldRemaining = newRemaining = 0;
     } else if (line.startsWith("--- ")) {
       oldPath = patchPath(line.slice(4), "a/");
@@ -157,30 +192,77 @@ function diffLocations(lines: string[]): Location[] {
         newRemaining = Number(hunk[4] ?? 1);
       }
     }
-    return fallback;
-  });
+  };
 }
 
-function scanLocations(diffLines: string[], previousLines: string[]): Location[] {
-  const patchLocations = diffLocations(diffLines);
-  return [
-    ...patchLocations,
-    ...previousLines.map((_line, index) => ({
-      path: "previous candidate",
-      file: undefined,
-      line: index + 1,
-      kind: "message line",
-    })),
-    ...patchLocations,
-  ];
+type Lookup = (line: number) => Location;
+
+function scanLocations(
+  diff: string,
+  patchLines: number,
+  candidateLines: number,
+  findings: Finding[],
+): Lookup {
+  // Scanner positions are one-based. Both copies of the patch share the same locations.
+  const offset = patchLines + candidateLines;
+  const locations = new Map<number, Location | undefined>();
+  for (const { start, end } of findings) {
+    for (let line = start; line <= end; line++) {
+      if (line <= patchLines) locations.set(line, undefined);
+      else if (line > offset) locations.set(line - offset, undefined);
+    }
+  }
+
+  const advance = createPatchReader();
+  let remaining = locations.size;
+  let start = 0;
+  for (let number = 1; remaining > 0; number++) {
+    const end = diff.indexOf("\n", start);
+    const capture = locations.has(number);
+    const location = advance(diff.slice(start, end === -1 ? diff.length : end), capture);
+    if (capture) {
+      remaining--;
+      locations.set(
+        number,
+        location ?? {
+          path: "staged diff",
+          file: undefined,
+          line: number,
+          kind: "patch line",
+        },
+      );
+    }
+    if (end === -1) break;
+    start = end + 1;
+  }
+
+  return (line) => {
+    if (line > patchLines && line <= offset) {
+      return {
+        path: "previous candidate",
+        file: undefined,
+        line: line - patchLines,
+        kind: "message line",
+      };
+    }
+    return locations.get(line > offset ? line - offset : line)!;
+  };
 }
 
-function findingMessage(findings: Finding[], locations: Location[]): string {
+function matchesFile(finding: Finding, lookup: Lookup, file: Buffer): boolean {
+  for (let line = finding.start; line <= finding.end; line++) {
+    if (!lookup(line).file?.equals(file)) return false;
+  }
+  return true;
+}
+
+function findingMessage(findings: Finding[], lookup: Lookup): string {
   const groups = new Map<string, { rule: string; location: Location; lines: Set<number> }>();
   for (const finding of findings) {
-    for (let index = finding.start - 1; index < finding.end; index++) {
-      const location = locations[index]!;
-      const key = JSON.stringify([finding.rule, location.path, location.kind]);
+    for (let line = finding.start; line <= finding.end; line++) {
+      const location = lookup(line);
+      // Rule IDs and escaped display paths cannot contain NUL.
+      const key = `${finding.rule}\0${location.path}\0${location.kind}`;
       let group = groups.get(key);
       if (!group) {
         group = { rule: finding.rule, location, lines: new Set() };
@@ -189,21 +271,23 @@ function findingMessage(findings: Finding[], locations: Location[]): string {
       group.lines.add(location.line);
     }
   }
-  const details: string[] = [];
+  const visible: string[] = [];
+  let omitted = 0;
   for (const { rule, location, lines } of groups.values()) {
     const sorted = [...lines].sort((a, b) => a - b);
     for (let index = 0; index < sorted.length; index++) {
       const start = sorted[index]!;
       let end = start;
       while (sorted[index + 1] === end + 1) end = sorted[++index]!;
+      if (visible.length === displayLimit) {
+        omitted++;
+        continue;
+      }
       const range = start === end ? String(start) : `${start}-${end}`;
-      details.push(`${rule} — ${location.path}:${range} (${location.kind})`);
+      visible.push(`${rule} — ${location.path}:${range} (${location.kind})`);
     }
   }
-  const visible = details.slice(0, displayLimit);
-  if (details.length > displayLimit) {
-    visible.push(`${details.length - displayLimit} more locations omitted.`);
-  }
+  if (omitted) visible.push(`${omitted} more locations omitted.`);
   return [
     detectionMessage,
     ...visible,
@@ -225,12 +309,7 @@ export async function assertNoSecrets(
     allowSecrets?: readonly SecretAllowance[];
   } = {},
 ): Promise<void> {
-  const diffLines = diff.split("\n");
-  const previousLines = previousCandidate.split("\n");
-  const allowances = allowSecrets.map(({ rule, path }) => ({ rule, file: Buffer.from(path) }));
-  // Removing patch prefixes also detects multiline secrets. Preserve line counts for diagnostics.
-  const normalizedDiff = diffLines.map((line) => line.replace(/^[ +-]/, "")).join("\n");
-  const text = [diff, previousCandidate, normalizedDiff].join("\n");
+  const { input, patchLines } = scanInput(diff, previousCandidate);
   const directory = await mkdtemp(join(temporaryDirectory, "git-scrivener-scan-"));
   try {
     const template = join(directory, "locations.tmpl");
@@ -291,11 +370,12 @@ export async function assertNoSecrets(
       });
       child.once("close", (code, signal) => {
         if (code === 42) {
+          const candidateLines = lineCount(previousCandidate);
           const findings =
             reportBytes <= reportLimit && signal === null && !inputFailed
               ? parseFindings(
                   Buffer.concat(chunks).toString("utf8"),
-                  diffLines.length * 2 + previousLines.length,
+                  patchLines * 2 + candidateLines,
                 )
               : undefined;
           if (!findings) {
@@ -306,19 +386,20 @@ export async function assertNoSecrets(
             );
             return;
           }
-          const locations = scanLocations(diffLines, previousLines);
+          const lookup = scanLocations(diff, patchLines, candidateLines, findings);
+          const allowances = allowSecrets.map(({ rule, path }) => ({
+            rule,
+            file: Buffer.from(path),
+          }));
           const remaining = findings.filter(
             (finding) =>
               !allowances.some(
                 (allowance) =>
-                  allowance.rule === finding.rule &&
-                  locations
-                    .slice(finding.start - 1, finding.end)
-                    .every((location) => location.file?.equals(allowance.file)),
+                  allowance.rule === finding.rule && matchesFile(finding, lookup, allowance.file),
               ),
           );
           if (remaining.length === 0) resolve();
-          else reject(new SecretFindingError(findingMessage(remaining, locations)));
+          else reject(new SecretFindingError(findingMessage(remaining, lookup)));
         } else if (code !== 0 || signal !== null || inputFailed || reportBytes > 0) {
           reject(
             new SecretScanError(
@@ -329,7 +410,7 @@ export async function assertNoSecrets(
           resolve();
         }
       });
-      child.stdin.end(text, "utf8");
+      child.stdin.end(input);
     });
   } finally {
     await rm(directory, { recursive: true, force: true });

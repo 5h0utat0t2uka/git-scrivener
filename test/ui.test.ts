@@ -354,6 +354,29 @@ test("timeline markers decorate steps without changing file names or candidate t
   assert.match(text, /│\n○  Committing with Git\n│\n○  No commit was created\.\n\n/);
 });
 
+test("the Detected heading and wrapped paths share the README timeline indentation", (t) => {
+  const view = terminal(t);
+  view.output.columns = 18;
+  view.ui.files(
+    ["README.md", "src/日本語の長いファイル名設定.ts", "docs/ss1.png"].map((path) =>
+      Buffer.from(path),
+    ),
+  );
+  const rows = stripVTControlCharacters(view.text()).trimEnd().split("\n");
+  assert.deepEqual(
+    rows.map((row) => row.trimEnd()),
+    [
+      "○  Detected 3",
+      "│  staged files",
+      "│  README.md",
+      "│  src/日本語の長",
+      "│  いファイル名設",
+      "│  定.ts",
+      "│  docs/ss1.png",
+    ],
+  );
+});
+
 test("wrapped file names and analysis results align with the timeline text", async (t) => {
   const view = terminal(t);
   view.output.columns = 25;
