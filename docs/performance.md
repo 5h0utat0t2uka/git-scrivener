@@ -196,3 +196,47 @@ mkdir -p .benchmarks/phase2/base/src
 git show 7b7961ac57b67b39b02e1166cd84504bfae1f276:src/secrets.ts > .benchmarks/phase2/base/src/secrets.ts
 node test/benchmark-scan.ts .benchmarks/phase2/scan.json .benchmarks/phase2/base/src/secrets.ts src/secrets.ts
 ```
+
+## Git process count and staged inspection
+
+Compared with `bbb50b2` on Linux x86_64 using Git 2.56.1, Node.js 26.15.1 and Betterleaks 1.10.1. The work-tree check shares a `rev-parse` call with HEAD resolution, in parallel with `symbolic-ref`. Git requires a fully merged index for [write-tree](https://git-scm.com/docs/git-write-tree). A failed write still stops the operation and triggers `ls-files --unmerged` for a conflict-specific diagnostic.
+
+The patch and NUL-delimited path list are read concurrently. This can briefly run two Git readers at once. The CLI waits for both before checking HEAD, the branch and the staged tree again. State checks still run before generation, after secret approval, and before committing. These checks detect changes between observations and do not lock the repository throughout review.
+
+### Git invocations
+
+Traced separately from timing with `GIT_TRACE` on an existing branch. A regular interactive commit includes one snapshot, one pre-generation check and the commit step. Counts exclude hooks, maintenance, and optional actions such as editing and regenerating.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| `--check` | 10 | 7 |
+| Snapshot with file list | 11 | 8 |
+| One subsequent state check | 4 | 3 |
+| Commit step including shell lookup, state check and commit | 6 | 5 |
+| Interactive generation through commit | 21 | 16 |
+
+On an unborn branch, Git still runs one additional `show-ref` per state check to distinguish a missing branch from an invalid HEAD.
+
+### Timings
+
+Medians of 20 samples after three warmups per variant, alternating order. CLI cases use fresh Node processes with the compile cache disabled. Snapshot timings measure `readStagedSnapshot` inside an already running Node process, including its Git children. Each snapshot matched the baseline including raw file paths, patch, HEAD, branch, and tree.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| CLI `--check`, unborn branch | 83.8 ms | 72.8 ms |
+| CLI `--check`, 121-byte patch | 78.2 ms | 64.0 ms |
+| CLI `--check`, 900,116-byte patch | 81.7 ms | 69.0 ms |
+| CLI `--check`, 100,000 indexed files and 121-byte patch | 132.9 ms | 99.8 ms |
+| Snapshot, 121-byte patch | 34.1 ms | 19.5 ms |
+| Snapshot, 100,000 indexed files and 121-byte patch | 79.5 ms | 42.7 ms |
+| OpenAI generation → cancel, mocked API | 314.6 ms | 304.9 ms |
+| Anthropic generation → cancel, mocked API | 304.3 ms | 279.6 ms |
+
+The existing-branch cases stage one new file. The large index uses 100 directories of 1,000 tracked files with identical contents. The unborn-branch CLI case and generation cases use `test/benchmark.ts` with a real scan and mocked provider responses. Generation timings varied considerably and exclude network latency.
+
+To repeat the standard CLI cases, save the baseline build's `dist/` and `package.json` under `.benchmarks/phase3/base/`, then run the following in the updated checkout.
+
+```sh
+pnpm build
+node test/benchmark.ts .benchmarks/phase3/runtime.json before=.benchmarks/phase3/base/dist/cli.js after=dist/cli.js
+```

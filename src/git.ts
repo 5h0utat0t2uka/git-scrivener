@@ -58,22 +58,41 @@ function runGit(args: string[], context: GitContext, options: GitOptions = {}) {
   });
 }
 
-async function readState(context: GitContext) {
-  const unmerged = await runGit(["ls-files", "--unmerged", "-z", "--", ":/"], context, {
-    overflowMessage: "Resolve all unmerged paths before generating a commit message.",
-  });
-  if (unmerged.stdout.length !== 0) {
-    throw new RepositoryError("Resolve all unmerged paths before generating a commit message.");
+async function readIndexTree(context: GitContext) {
+  try {
+    // write-tree requires a fully merged index. Only read the index again to
+    // distinguish conflicts from other failures, never to accept a failed write.
+    const { stdout } = await runGit(["write-tree"], context);
+    return stdout.toString("utf8").trim();
+  } catch (error) {
+    const message = "Resolve all unmerged paths before generating a commit message.";
+    const unmerged = await runGit(["ls-files", "--unmerged", "-z", "--", ":/"], context, {
+      overflowMessage: message,
+    });
+    if (unmerged.stdout.length !== 0) throw new RepositoryError(message);
+    throw error;
   }
+}
 
-  const symbolic = await runGit(["symbolic-ref", "--quiet", "HEAD"], context, {
-    allowExitOne: true,
-  });
-  const headRef = symbolic.code === 0 ? symbolic.stdout.toString("utf8").trim() : null;
-  const resolved = await runGit(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], context, {
-    allowExitOne: true,
-  });
-  const head = resolved.code === 0 ? resolved.stdout.toString("utf8").trim() : null;
+async function readState(context: GitContext) {
+  // rev-parse prints the work-tree flag first, even when HEAD is unborn.
+  const [resolved, symbolic] = await Promise.allSettled([
+    runGit(
+      ["rev-parse", "--is-inside-work-tree", "--verify", "--quiet", "HEAD^{commit}"],
+      context,
+      { allowExitOne: true },
+    ),
+    runGit(["symbolic-ref", "--quiet", "HEAD"], context, { allowExitOne: true }),
+  ]);
+  if (resolved.status === "rejected") throw resolved.reason;
+  const [inside, commit] = resolved.value.stdout.toString("utf8").trimEnd().split("\n");
+  if (inside !== "true") {
+    throw new RepositoryError("Run git scrivener inside a Git working tree.");
+  }
+  if (symbolic.status === "rejected") throw symbolic.reason;
+  const headRef = symbolic.value.code === 0 ? symbolic.value.stdout.toString("utf8").trim() : null;
+  const head = resolved.value.code === 0 ? commit : null;
+  if (head === undefined) throw new RepositoryError("Git did not return a HEAD commit.");
   if (head === null) {
     // Only a missing branch ref is an unborn HEAD; do not conceal a broken HEAD.
     if (headRef === null) {
@@ -87,7 +106,7 @@ async function readState(context: GitContext) {
     }
   }
 
-  const tree = (await runGit(["write-tree"], context)).stdout.toString("utf8").trim();
+  const tree = await readIndexTree(context);
   return { head, headRef, tree };
 }
 
@@ -116,34 +135,36 @@ async function inspectStagedDiff(
   }
 
   const context = { cwd, env };
-  const inside = await runGit(["rev-parse", "--is-inside-work-tree"], context);
-  if (inside.stdout.toString("utf8").trim() !== "true") {
-    throw new RepositoryError("Run git scrivener inside a Git working tree.");
-  }
-
   const before = await readState(context);
-  const result = await runGit(
-    [
-      "diff",
-      "--cached",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-color",
-      "--no-relative",
-      "--ignore-submodules=none",
-      "--src-prefix=a/",
-      "--dst-prefix=b/",
-      "--unified=3",
-      ...(before.head === null ? [] : [before.head]),
-      "--",
-    ],
-    context,
-    {
-      maxBuffer: maxDiffBytes,
-      overflowMessage: `The staged diff exceeds the ${maxDiffBytes}-byte limit. Stage a smaller change or explicitly increase --max-diff-bytes.`,
-    },
-  );
-  const files = includeFiles ? await readStagedPaths(context, before.head, maxDiffBytes) : [];
+  const diffArgs = [
+    "diff",
+    "--cached",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-relative",
+    "--ignore-submodules=none",
+  ];
+  const revisions = before.head === null ? ["--"] : [before.head, "--"];
+  const [patch, paths] = await Promise.allSettled([
+    runGit(
+      [...diffArgs, "--src-prefix=a/", "--dst-prefix=b/", "--unified=3", ...revisions],
+      context,
+      {
+        maxBuffer: maxDiffBytes,
+        overflowMessage: `The staged diff exceeds the ${maxDiffBytes}-byte limit. Stage a smaller change or explicitly increase --max-diff-bytes.`,
+      },
+    ),
+    includeFiles
+      ? runGit([...diffArgs, "--name-only", "-z", ...revisions], context, {
+          maxBuffer: maxDiffBytes,
+        })
+      : undefined,
+  ]);
+  // Wait for both readers and preserve patch errors (including the size limit) first.
+  if (patch.status === "rejected") throw patch.reason;
+  if (paths.status === "rejected") throw paths.reason;
+  const diff = patch.value.stdout;
   const after = await readState(context);
   if (
     before.head !== after.head ||
@@ -152,40 +173,22 @@ async function inspectStagedDiff(
   ) {
     throw new RepositoryError("HEAD or staged contents changed while reading the diff. Try again.");
   }
-  if (result.stdout.length === 0) {
+  if (diff.length === 0) {
     throw new RepositoryError("No staged changes. Stage the intended changes with git add first.");
   }
-  if (!isUtf8(result.stdout)) {
+  if (!isUtf8(diff)) {
     throw new RepositoryError("The staged diff contains non-UTF-8 text and cannot be processed.");
   }
 
-  return { ...before, diff: result.stdout, files };
+  return { ...before, diff, files: paths.value ? parseStagedPaths(paths.value.stdout) : [] };
 }
 
-async function readStagedPaths(context: GitContext, head: string | null, maxDiffBytes: number) {
-  const names = await runGit(
-    [
-      "diff",
-      "--cached",
-      "--name-only",
-      "-z",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-color",
-      "--no-relative",
-      "--ignore-submodules=none",
-      ...(head === null ? [] : [head]),
-      "--",
-    ],
-    context,
-    { maxBuffer: maxDiffBytes },
-  );
-
+function parseStagedPaths(names: Buffer) {
   // Git paths are byte sequences. Keep them intact until the UI escapes them.
   const files: Buffer[] = [];
   let start = 0;
-  for (let end = names.stdout.indexOf(0); end !== -1; end = names.stdout.indexOf(0, start)) {
-    files.push(names.stdout.subarray(start, end));
+  for (let end = names.indexOf(0); end !== -1; end = names.indexOf(0, start)) {
+    files.push(names.subarray(start, end));
     start = end + 1;
   }
   return files;
