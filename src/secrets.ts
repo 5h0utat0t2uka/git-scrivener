@@ -47,6 +47,9 @@ interface Location {
 const detectionMessage = "Potential secrets detected in the data to send. No request was made.";
 const reportLimit = 256 * 1024;
 const displayLimit = 20;
+// Bound scanner launches even if a patch introduces many different file types.
+// Unchecked findings keep their original verdict.
+const passwordRecheckLimit = 8;
 
 function parseFindings(report: string, lineCount: number): Finding[] | undefined {
   // The fixed template terminates every record; a missing terminator may indicate truncation.
@@ -257,6 +260,17 @@ function matchesFile(finding: Finding, lookup: Lookup, file: Buffer): boolean {
   return true;
 }
 
+function passwordSuffix({ rule, start, end }: Finding, lookup: Lookup): string | undefined {
+  if (rule !== "generic-password" || start !== end) return;
+  // Betterleaks decides which extensions denote code. Keep paths and arbitrary
+  // filename bytes out of process arguments, including for Git-quoted names.
+  const file = lookup(start).file;
+  return file
+    ?.toString("utf8")
+    .match(/\.[a-z0-9]{1,16}(?:\.(?:example|sample|template))?$/i)?.[0]
+    .toLowerCase();
+}
+
 function findingMessage(findings: Finding[], lookup: Lookup): string {
   const groups = new Map<string, { rule: string; location: Location; lines: Set<number> }>();
   for (const finding of findings) {
@@ -312,26 +326,43 @@ export async function assertNoSecrets(
 ): Promise<void> {
   const { input, patchLines } = scanInput(diff, previousCandidate);
   const candidateLines = lineCount(previousCandidate);
-  const findings = await scan(
-    input,
-    patchLines * 2 + candidateLines,
-    env,
-    temporaryDirectory,
-    "send",
-  );
+  const scanPatch = (suffix?: string) =>
+    scan(input, patchLines * 2 + candidateLines, env, temporaryDirectory, "send", suffix);
+  const findings = await scanPatch();
   if (!findings.length) return;
   const lookup = scanLocations(diff, patchLines, candidateLines, findings);
   const allowances = allowSecrets.map(({ rule, path }) => ({
     rule,
     file: Buffer.from(path),
   }));
-  const remaining = findings.filter(
-    (finding) =>
-      !allowances.some(
+  const remaining: Finding[] = [];
+  const rechecks = new Map<string, Set<number>>();
+  for (const finding of findings) {
+    if (
+      allowances.some(
         (allowance) =>
           allowance.rule === finding.rule && matchesFile(finding, lookup, allowance.file),
-      ),
-  );
+      )
+    )
+      continue;
+
+    // stdin has one path for the entire stream. Reuse the same bytes and line
+    // numbers, applying the contextual verdict only to matching file types.
+    const suffix = passwordSuffix(finding, lookup);
+    if (suffix) {
+      let lines = rechecks.get(suffix);
+      if (!lines && rechecks.size < passwordRecheckLimit) {
+        lines = new Set<number>();
+        for (const { rule, start, end } of await scanPatch(suffix)) {
+          if (rule !== "generic-password") continue;
+          for (let line = start; line <= end; line++) lines.add(line);
+        }
+        rechecks.set(suffix, lines);
+      }
+      if (lines && !lines.has(finding.start)) continue;
+    }
+    remaining.push(finding);
+  }
   if (remaining.length === 0) return;
   throw new SecretFindingError(findingMessage(remaining, lookup));
 }
@@ -378,6 +409,7 @@ async function scan(
   env: NodeJS.ProcessEnv,
   temporaryDirectory: string,
   purpose: "send" | "commit",
+  suffix?: string,
 ): Promise<Finding[]> {
   const stopped = purpose === "send" ? "No request was made." : "No commit was created.";
   const directory = await mkdtemp(join(temporaryDirectory, "git-scrivener-scan-"));
@@ -395,13 +427,17 @@ async function scan(
         ([key]) => !/^(?:BETTERLEAKS_|GITLEAKS_)/.test(key),
       ),
     );
-    scanEnv.BETTERLEAKS_CONFIG_TOML = "[extend]\nuseDefault = true\n";
+    // A path must inform the password rule without skipping the whole input
+    // via Betterleaks' default file prefilter (e.g. for .svg).
+    scanEnv.BETTERLEAKS_CONFIG_TOML =
+      (suffix ? 'prefilter = "false"\n' : "") + "[extend]\nuseDefault = true\n";
 
     return await new Promise<Finding[]>((resolve, reject) => {
       const child = spawn(
         "betterleaks",
         [
           "stdin",
+          ...(suffix ? [`--set-attr=path=source${suffix}`] : []),
           "--no-banner",
           "--no-color",
           "--redact=100",
