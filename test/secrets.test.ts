@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, readdirSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
@@ -80,6 +80,114 @@ test("accepts ordinary text and removes its temporary directory", async (t) => {
     temporaryDirectory: repo.cwd,
   });
   assert.deepEqual(readdirSync(repo.cwd), []);
+});
+
+test("Betterleaks distinguishes a staged .mjs variable restore from a password literal", async (t) => {
+  const repo = fixture(t);
+  const path = "tests/restore-env.test.mjs";
+  mkdirSync(join(repo.cwd, "tests"));
+  const assignment = "process.env.CREDENTIAL_PASSWORD = ";
+  const contents = (value: string) =>
+    "\n".repeat(312) +
+    [
+      "const password = process.env.CREDENTIAL_PASSWORD;",
+      "t.after(() => {",
+      `  ${assignment}${value};`,
+      "});",
+      "delete process.env.CREDENTIAL_PASSWORD;",
+      "",
+    ].join("\n");
+  repo.write(path, contents("password"));
+  repo.git(["add", path]);
+  const options = { env: repo.env, temporaryDirectory: repo.cwd };
+  const staged = await readStagedSnapshot({ cwd: repo.cwd, env: repo.env });
+  const literal = "localDemo!6x8";
+  repo.write(path, contents(JSON.stringify(literal)));
+  await assertNoSecrets(staged.diff, options);
+
+  repo.git(["add", path]);
+  const changed = await readStagedSnapshot({ cwd: repo.cwd, env: repo.env });
+  await assert.rejects(assertNoSecrets(changed.diff, options), (error: unknown) => {
+    assert.ok(error instanceof SecretFindingError);
+    assert.ok(error.message.includes(`generic-password — ${path}:315 (added, staged)`));
+    assert.equal(error.message.includes(literal), false);
+    return true;
+  });
+});
+
+test("password filtering follows each Git path and never applies to patch metadata or messages", async (t) => {
+  const repo = fixture(t, false);
+  const assignment = "process.env.CREDENTIAL_PASSWORD = " + "password;";
+  const diff = [
+    "diff --git a/config.env b/restored.ts",
+    "--- a/config.env",
+    "+++ b/restored.ts",
+    `@@ -10,2 +20,2 @@ ${assignment}`,
+    `-${assignment}`,
+    `+${assignment}`,
+    ` ${assignment}`,
+    "diff --git a/old.js b/pnpm-lock.yaml",
+    "--- a/old.js",
+    "+++ b/pnpm-lock.yaml",
+    "@@ -5 +6 @@",
+    `-${assignment}`,
+    `+${assignment}`,
+    "diff --git a/image.svg b/image.svg",
+    "--- a/image.svg",
+    "+++ b/image.svg",
+    "@@ -0,0 +1 @@",
+    `+${assignment}`,
+    "",
+  ].join("\n");
+  const options = { env: repo.env, temporaryDirectory: repo.cwd };
+  const previousCandidate = `fix: restore\n\n${assignment}`;
+  await assert.rejects(
+    assertNoSecrets(diff, { ...options, previousCandidate }),
+    (error: unknown) => {
+      assert.ok(error instanceof SecretFindingError);
+      assert.match(error.message, /generic-password — config\.env:10 \(removed, HEAD\)/);
+      assert.match(error.message, /generic-password — pnpm-lock\.yaml:6 \(added, staged\)/);
+      assert.match(error.message, /generic-password — image\.svg:1 \(added, staged\)/);
+      assert.match(error.message, /generic-password — staged diff:4 \(patch line\)/);
+      assert.match(error.message, /generic-password — previous candidate:3 \(message line\)/);
+      assert.doesNotMatch(error.message, /restored\.ts|old\.js|CREDENTIAL_PASSWORD/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    assertSafeCommitMessage(previousCandidate, repo.env, repo.cwd),
+    /generic-password — commit message:3/,
+  );
+});
+
+test("a failed password recheck cannot be approved as a false positive", async (t) => {
+  const repo = fixture(t, false);
+  repo.write(
+    "betterleaks",
+    `#!${process.execPath}
+import { readFileSync } from "node:fs";
+readFileSync(0);
+if (process.argv.includes("--set-attr=path=source.mjs")) {
+  process.exitCode = 1;
+} else {
+  process.stdout.write("generic-password\\t5\\t5\\n");
+  process.exitCode = 42;
+}
+`,
+  );
+  chmodSync(join(repo.cwd, "betterleaks"), 0o700);
+  repo.env.PATH = repo.cwd;
+  const diff =
+    "diff --git a/test.mjs b/test.mjs\n--- a/test.mjs\n+++ b/test.mjs\n@@ -0,0 +1 @@\n+test\n";
+  await assert.rejects(
+    assertNoSecrets(diff, { ...repo, temporaryDirectory: repo.cwd }),
+    (error: unknown) => {
+      assert.ok(error instanceof SecretScanError);
+      assert.ok(!(error instanceof SecretFindingError));
+      assert.match(error.message, /scan did not complete successfully/);
+      return true;
+    },
+  );
 });
 
 test("preserves scanner input bytes and strips just one diff prefix after each LF", async (t) => {
