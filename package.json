@@ -37,15 +37,15 @@
     }
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "1.20.0",
+    "@anthropic-ai/sdk": "1.23.0",
     "@clack/core": "1.6.0",
     "@clack/prompts": "1.9.0",
-    "openai": "7.74.0",
+    "openai": "7.79.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "24.19.5",
-    "tsdown": "0.23.10",
-    "typescript": "7.0.2"
+    "tsdown": "0.23.11",
+    "typescript": "7.1.2"
   }
 }
